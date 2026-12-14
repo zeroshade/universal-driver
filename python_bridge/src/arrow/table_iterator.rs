@@ -583,6 +583,29 @@ mod tests {
     }
 
     #[test]
+    fn collection_accepts_the_widths_another_type_converter_takes() {
+        // TIME(3) converts from Int32 and from Int64 to the same output type.
+        let time = |data_type: DataType, column: arrow::array::ArrayRef| {
+            let field =
+                Field::new("t", data_type, true).with_metadata(metadata("TIME", &[("scale", "3")]));
+            RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column]).unwrap()
+        };
+        let narrow = time(
+            DataType::Int32,
+            Arc::new(arrow::array::Int32Array::from(vec![1_000])),
+        );
+        let wide = time(DataType::Int64, Arc::new(Int64Array::from(vec![2_000])));
+        let converter = TableConverter::new(false, false, None);
+
+        let batches = converter
+            .convert_collected_batches(narrow.schema_ref(), vec![narrow.clone(), wide])
+            .unwrap();
+
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].schema(), batches[1].schema());
+    }
+
+    #[test]
     fn collection_checks_first_non_empty_batch_against_wire_schema() {
         let coefficient = i128::from(i64::MAX) + 1;
         let matching = fixed_decimal_batch(coefficient, 2);

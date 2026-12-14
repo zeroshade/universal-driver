@@ -141,8 +141,11 @@ fn width_logical_type(field: &Field) -> Option<&str> {
 }
 
 fn compatible_widths(expected: &Field, field: &Field) -> bool {
+    // Only FIXED and simple-interval fields are ever replaced. Any other
+    // column keeps its own field, and its converter decides which physical
+    // types it takes.
     let Some(logical) = width_logical_type(expected) else {
-        return false;
+        return true;
     };
     let Some(scale) = coefficient_scale(expected, logical) else {
         return false;

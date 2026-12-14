@@ -34,7 +34,9 @@ use crate::conversion::{
     column_size_from_field, decimal_digits_from_field, num_prec_radix_from_field,
     octet_length_from_field, sql_type_from_field, verbose_sql_type_from_field,
 };
-use arrow::array::{Array, ArrayRef, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray};
+use arrow::array::{
+    Array, ArrayRef, Decimal128Array, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray,
+};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use odbc_sys as sql;
 use sf_core::protobuf::generated::database_driver_v1::{
@@ -632,6 +634,12 @@ fn key_seq_value_at(batch: &RecordBatch, col: usize, row: usize) -> OdbcResult<i
         DataType::Int64 => array
             .as_any()
             .downcast_ref::<Int64Array>()
+            .and_then(|a| i16::try_from(a.value(row)).ok()),
+        // A JSON-format SHOW result declares the column NUMBER(38,0), which
+        // arrives as Decimal128 whatever the value.
+        DataType::Decimal128(_, 0) => array
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
             .and_then(|a| i16::try_from(a.value(row)).ok()),
         _ => None,
     };
@@ -6527,5 +6535,45 @@ mod sqlcolumns_decode_tests {
         let json = r#"{"type":"FIXED","precision":10,"scale":0}"#;
         let d = decode_data_type_json(json, "N".to_string(), 1, None, None);
         assert!(d.nullable);
+    }
+}
+
+#[cfg(test)]
+mod key_seq_tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn key_seq(array: ArrayRef) -> OdbcResult<i16> {
+        let schema = Schema::new(vec![Field::new(
+            "key_sequence",
+            array.data_type().clone(),
+            true,
+        )]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![array]).unwrap();
+        key_seq_value_at(&batch, 0, 0)
+    }
+
+    fn decimal(value: i128, scale: i8) -> ArrayRef {
+        Arc::new(
+            Decimal128Array::from(vec![value])
+                .with_precision_and_scale(38, scale)
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn key_sequence_reads_from_every_width_a_show_result_uses() {
+        assert_eq!(key_seq(Arc::new(Int64Array::from(vec![2]))).unwrap(), 2);
+        // A JSON-format SHOW result: NUMBER(38,0) as Decimal128.
+        assert_eq!(key_seq(decimal(2, 0)).unwrap(), 2);
+        assert_eq!(key_seq(decimal(i128::from(i16::MAX), 0)).unwrap(), i16::MAX);
+    }
+
+    #[test]
+    fn key_sequence_outside_smallint_or_fractional_is_rejected() {
+        assert!(key_seq(decimal(i128::from(i16::MAX) + 1, 0)).is_err());
+        assert!(key_seq(decimal(20, 1)).is_err());
+        assert!(key_seq(Arc::new(Decimal128Array::from(vec![None::<i128>]))).is_err());
     }
 }
