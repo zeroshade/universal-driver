@@ -72,7 +72,8 @@ public interface SnowflakeResultSetSerializable {
   /**
    * Retrieve total row count included in the ResultSet Serializable object.
    *
-   * @return the total row count from metadata
+   * @return the total row count from metadata, or {@code -1} if a chunk did not provide a row count.
+   *     A count of {@code 0} means the result is known to contain no rows.
    * @throws SQLException if an error occurs
    */
   long getRowCount() throws SQLException;

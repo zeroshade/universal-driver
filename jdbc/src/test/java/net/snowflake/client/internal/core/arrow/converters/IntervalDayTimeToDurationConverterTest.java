@@ -164,6 +164,19 @@ public class IntervalDayTimeToDurationConverterTest extends BaseConverterTest {
   }
 
   @Test
+  void shouldUseScaledDecimalValueForSimpleInterval() throws Exception {
+    Map<String, String> meta = intervalFieldMeta();
+    meta.put("precision", "9");
+    meta.put("scale", "9");
+    try (Column decimals = ColumnBuilder.decimal("c", 38, 1, meta)) {
+      ColumnBuilder.set(decimals, 0, new BigDecimal("123.0"));
+
+      ArrowVectorConverter converter = ArrowVectorConverterUtil.initConverter(decimals, this, 0);
+      assertEquals(Duration.ofNanos(123), converter.toDuration(0));
+    }
+  }
+
+  @Test
   public void shouldReadReloadedNanosWithoutRebuildingConverter() throws Exception {
     Column vector = createVector(2L * NANOS_IN_SECOND);
     try {

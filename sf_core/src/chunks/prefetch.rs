@@ -360,6 +360,11 @@ impl<D: DownloadChunk, P: ParseChunk> ChunkPipeline<D, P> {
         &mut self,
         tx: &tokio::sync::mpsc::Sender<Result<Chunk, ArrowError>>,
     ) -> Result<(), SendError<Result<Chunk, ArrowError>>> {
+        // Opening a result with no inline chunk already took the head task,
+        // which can be the only one the budget allowed; the rest are pending.
+        if self.tasks.is_empty() {
+            self.fill().await;
+        }
         while let Some(task) = self.next_task() {
             let result = task
                 .await
@@ -644,6 +649,38 @@ mod tests {
         .await
         .expect("all chunks arrive once consumed");
         assert_eq!(downloader.state.lock().unwrap().finished.len(), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remote_only_result_with_a_one_chunk_budget_delivers_every_chunk() {
+        let downloader = DelayedDownloader::default();
+        for (prefetch_threads, memory_limit_mb) in [(1, 1), (2, 1), (1, 2)] {
+            let config = PrefetchConfig {
+                prefetch_threads,
+                memory_limit_mb,
+                ..PrefetchConfig::default()
+            };
+            downloader.state.lock().unwrap().finished.clear();
+            let (mut reader, _abort) = PrefetchChunkReader::open(
+                None,
+                (0..4).map(chunk).collect(),
+                downloader.clone(),
+                EmptyParser,
+                &config,
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while futures::StreamExt::next(&mut reader).await.is_some() {}
+            })
+            .await
+            .expect("the stream ends");
+            assert_eq!(
+                downloader.state.lock().unwrap().finished.len(),
+                4,
+                "threads {prefetch_threads}, limit {memory_limit_mb} MiB"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

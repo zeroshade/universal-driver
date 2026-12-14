@@ -40,6 +40,10 @@ public final class ArrowVectorConverterUtil {
       }
     }
     if (logicalType == SnowflakeType.INTERVAL_DAY_TIME) {
+      // The Int64 converter treats the coefficient as whole nanoseconds.
+      if (field.getScale() != 0) {
+        return false;
+      }
       // The metadata precision distinguishes simple intervals from intentionally wide compounds.
       String precision = field.getMetadata().get("precision");
       return precision != null && Integer.parseInt(precision) < FIRST_COMPOUND_DAY_TIME_PRECISION;

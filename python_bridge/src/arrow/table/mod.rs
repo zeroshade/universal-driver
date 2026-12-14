@@ -56,14 +56,14 @@ impl CollectionDecimalWidths {
 
     pub(super) fn observe_batch(&mut self, batch: &RecordBatch) {
         for (index, keep_decimal) in &mut self.columns {
-            if !*keep_decimal {
-                // A batch that lacks the column or holds another type is not
-                // narrowed; its conversion reports the mismatch.
-                *keep_decimal = batch
-                    .columns()
-                    .get(*index)
-                    .and_then(|column| column.as_primitive_opt::<Decimal128Type>())
-                    .is_none_or(|decimals| !decimal128_fits_i64(decimals));
+            // A batch that lacks the column or holds another width says
+            // nothing about the Decimal128 batches, and converts on its own.
+            let decimals = batch
+                .columns()
+                .get(*index)
+                .and_then(|column| column.as_primitive_opt::<Decimal128Type>());
+            if let (false, Some(decimals)) = (*keep_decimal, decimals) {
+                *keep_decimal = !decimal128_fits_i64(decimals);
             }
         }
     }
@@ -107,7 +107,11 @@ impl TableConverter {
         let mut decimal_columns = widths.columns.iter().copied().peekable();
         for (index, (field, column)) in schema.fields().iter().zip(columns).enumerate() {
             let width = decimal_columns.next_if(|&(col, _)| col == index);
-            let (field, column) = if let Some((_, true)) = width {
+            // Only a Decimal128 column stays as it is; an integer batch of the
+            // same column still needs its scale applied.
+            let keep_wide = matches!(width, Some((_, true)))
+                && matches!(column.data_type(), DataType::Decimal128(..));
+            let (field, column) = if keep_wide {
                 (Arc::clone(field), column)
             } else {
                 self.convert_column(field, column, width.is_some())?
