@@ -407,23 +407,6 @@ class TestNumpyConversions:
         assert result == np.int64(value)
 
     @pytest.mark.parametrize(
-        "value,scale,expected",
-        [
-            (12345, 2, 123.45),
-            (100, 2, 1.0),
-            (1, 3, 0.001),
-            (-5000, 2, -50.0),
-        ],
-        ids=["normal", "even", "small", "negative"],
-    )
-    def test_fixed_to_numpy_float64(self, value, scale, expected):
-        """Test FIXED to numpy float64 with scale."""
-        context = ArrowConverterContext()
-        result = context.FIXED_to_numpy_float64(value, scale)
-        assert isinstance(result, np.float64)
-        assert result == np.float64(expected)
-
-    @pytest.mark.parametrize(
         "days",
         [0, 18628, 1, 36525, -1],
         ids=["epoch", "2021", "day_1", "2070", "before_epoch"],

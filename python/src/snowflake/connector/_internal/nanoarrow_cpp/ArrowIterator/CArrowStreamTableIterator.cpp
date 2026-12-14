@@ -15,7 +15,7 @@ Logger* CArrowStreamTableIterator::logger =
     new Logger("snowflake.connector.CArrowStreamTableIterator");
 
 namespace {
-  constexpr char collectionFailed[] = "An earlier Arrow batch collection failed during preparation";
+  constexpr char collectionFailed[] = "An earlier Arrow batch collection failed";
 
   void releaseStream(ArrowArrayStream* s) {
     if (s && s->release) s->release(s);
@@ -296,13 +296,20 @@ void CArrowStreamTableIterator::prepareCollection() {
     }
   });
   if (py::checkPyError()) {
-    // After a failed read, the buffered prefix is not a complete result.
-    m_collectionState = CollectionState::Failed;
-    m_bufferedBatches.clear();
-    m_currentArray.reset();
+    failCollection();
   } else {
     m_collectionState = CollectionState::Prepared;
   }
+}
+
+void CArrowStreamTableIterator::failCollection() {
+  // A consumed prefix cannot be recovered into a complete result.
+  m_collectionState = CollectionState::Failed;
+  m_currentArrayView.reset();
+  m_currentArray.reset();
+  m_bufferedBatches.clear();
+  m_exportArray.reset();
+  m_exportSchema.reset();
 }
 
 // ---------------------------------------------------------------------------

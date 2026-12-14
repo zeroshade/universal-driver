@@ -259,9 +259,6 @@ class ArrowConverterContext:
     def FIXED_to_numpy_int64(self, py_long: int) -> int64:
         return np.int64(py_long)  # type: ignore[no-any-return]
 
-    def FIXED_to_numpy_float64(self, py_long: int, scale: int) -> float64:
-        return np.float64(decimal.Decimal(py_long).scaleb(-scale))  # type: ignore[no-any-return]
-
     def DATE_to_numpy_datetime64(self, py_days: int) -> datetime64:
         return np.datetime64(py_days, "D")  # type: ignore[no-any-return]
 

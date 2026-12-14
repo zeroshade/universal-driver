@@ -577,6 +577,37 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn damaged_arrow_body_is_downloaded_again() {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::ipc::writer::StreamWriter;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1, 2]))])
+                .unwrap();
+        let mut writer = StreamWriter::try_new(Vec::new(), &schema).unwrap();
+        writer.write(&batch).unwrap();
+        let good = writer.into_inner().unwrap();
+        // Cut inside the record batch body, past the end-of-stream marker.
+        let truncated = good[..good.len() - 24].to_vec();
+        let parser = crate::chunks::ArrowChunkParser;
+
+        let downloader = ScriptedDownloader::new(vec![Ok(truncated.clone()), Ok(good)]);
+        let batches = download_and_parse(&downloader, parser.clone(), chunk(0), None)
+            .await
+            .unwrap();
+        assert_eq!(*downloader.calls.lock().unwrap(), 2);
+        assert_eq!(batches, [batch]);
+
+        let downloader = ScriptedDownloader::new(vec![Ok(truncated.clone()), Ok(truncated)]);
+        download_and_parse(&downloader, parser, chunk(0), None)
+            .await
+            .unwrap_err();
+        assert_eq!(*downloader.calls.lock().unwrap(), 2);
+    }
+
     fn chunk(index: usize) -> ChunkDownloadData {
         ChunkDownloadData {
             url: index.to_string(),

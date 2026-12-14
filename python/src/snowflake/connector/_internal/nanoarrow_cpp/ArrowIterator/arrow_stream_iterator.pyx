@@ -51,6 +51,7 @@ cdef extern from "CArrowStreamTableIterator.hpp" namespace "sf":
         uintptr_t getArrowSchemaPtr()
         uintptr_t getConvertedSchemaPtr()
         void prepareCollection() except *
+        void failCollection()
 
 
 cdef class ArrowStreamIterator:
@@ -207,7 +208,11 @@ cdef class ArrowStreamTableIterator:
                 msg=f'Failed to convert current row, cause: {error}',
                 errno=ER_FAILED_TO_CONVERT_ROW_TO_PYTHON_TYPE,
             ) from error
-        return list(self)
+        try:
+            return list(self)
+        except BaseException:
+            self.iterator.get().failCollection()
+            raise
 
     def get_converted_schema(self):
         cdef uintptr_t schema_ptr = self.iterator.get().getConvertedSchemaPtr()

@@ -6,12 +6,14 @@ use arrow::ffi::{FFI_ArrowSchema, to_ffi};
 use arrow::record_batch::RecordBatch;
 use pyo3::exceptions::{PyRuntimeError, PyStopIteration};
 use pyo3::prelude::*;
-use pyo3::types::PyType;
+use pyo3::types::{PyList, PyType};
 use sf_core::utils::sync::MutexRecoverExt;
 
 use super::table::TableConverter;
 use crate::arrow::error::{PlanError, StreamError, wrap_row_conversion};
 use crate::arrow::stream::RowStream;
+
+const COLLECTION_FAILED: &str = "An earlier Arrow batch collection failed";
 
 #[derive(Debug)]
 enum TakeError {
@@ -71,6 +73,7 @@ pub struct ArrowStreamTableIterator {
     wire_schema: SchemaRef,
     pyarrow: Option<PyArrowTypes>,
     converted_schema: Option<Py<PyAny>>,
+    collection_failed: bool,
 }
 
 #[pymethods]
@@ -131,7 +134,7 @@ impl ArrowStreamTableIterator {
             .map_err(|err| wrap_row_conversion(py, err))
     }
 
-    fn collect_batches(&mut self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+    fn collect_batches<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         self.all_batches(py)
             .map_err(|err| wrap_row_conversion(py, err))
     }
@@ -159,6 +162,7 @@ impl ArrowStreamTableIterator {
             ),
             pyarrow: None,
             converted_schema: None,
+            collection_failed: false,
         }
     }
 
@@ -177,6 +181,7 @@ impl ArrowStreamTableIterator {
     }
 
     fn next_batch(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.check_collection_failure()?;
         let converted = py.detach(|| self.take_converted_batch())?;
         let Some(converted) = converted else {
             return Err(PyStopIteration::new_err(()));
@@ -196,16 +201,30 @@ impl ArrowStreamTableIterator {
         Ok(self.converter.convert_collected_batches(batches)?)
     }
 
-    fn all_batches(&mut self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
-        let batches = py.detach(|| self.take_converted_batches())?;
-        if batches.is_empty() {
-            return Ok(Vec::new());
+    fn check_collection_failure(&self) -> PyResult<()> {
+        if self.collection_failed {
+            return Err(PyRuntimeError::new_err(COLLECTION_FAILED));
         }
-        let types = self.pyarrow(py)?;
-        batches
-            .into_iter()
-            .map(|batch| export_record_batch(py, types, batch))
-            .collect()
+        Ok(())
+    }
+
+    fn all_batches<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        self.check_collection_failure()?;
+        // Once the reader advances, no error path can recover the consumed prefix.
+        self.collection_failed = true;
+        let batches = py.detach(|| self.take_converted_batches())?;
+        let exported = if batches.is_empty() {
+            Vec::new()
+        } else {
+            let types = self.pyarrow(py)?;
+            batches
+                .into_iter()
+                .map(|batch| export_record_batch(py, types, batch))
+                .collect::<PyResult<_>>()?
+        };
+        let result = PyList::new(py, exported)?;
+        self.collection_failed = false;
+        Ok(result)
     }
 
     fn converted_schema(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -334,6 +353,15 @@ mod tests {
 
     fn converted_type(batch: &RecordBatch) -> DataType {
         batch.schema().field(0).data_type().clone()
+    }
+
+    fn fixed_decimal_batch(coefficient: i128, scale: i8) -> RecordBatch {
+        let column = Decimal128Array::from(vec![coefficient])
+            .with_precision_and_scale(38, scale)
+            .unwrap();
+        let field = Field::new("number", column.data_type().clone(), true)
+            .with_metadata(metadata("FIXED", &[("scale", &scale.to_string())]));
+        RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![Arc::new(column)]).unwrap()
     }
 
     #[test]
@@ -511,6 +539,103 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn collection_rejects_incompatible_fields_before_applying_exact_width() {
+        let wide = fixed_decimal_batch(i128::from(i64::MAX) + 1, 2);
+        let field = wide
+            .schema_ref()
+            .field(0)
+            .clone()
+            .with_data_type(DataType::Int64);
+        let converter = TableConverter::new(false, false, None);
+
+        for field in [
+            field.clone().with_name("unrelated"),
+            field
+                .clone()
+                .with_metadata(metadata("TIME", &[("scale", "2")])),
+            field.clone().with_nullable(false),
+            field.with_metadata(metadata("FIXED", &[("scale", "2"), ("nullable", "false")])),
+        ] {
+            let unrelated = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![field])),
+                vec![Arc::new(Int64Array::from(vec![12345]))],
+            )
+            .unwrap();
+            let error = converter
+                .convert_collected_batches(vec![wide.clone(), unrelated])
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("incompatible Arrow batch field metadata at column 0"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn collection_rejects_scale_changes_in_narrow_decimal_batches() {
+        let converter = TableConverter::new(true, false, None);
+        let error = converter
+            .convert_collected_batches(vec![
+                fixed_decimal_batch(12345, 2),
+                fixed_decimal_batch(67890, 3),
+            ])
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("incompatible Arrow batch field metadata at column 0"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn collection_rejects_scale_changes_without_exposing_coefficients() {
+        let coefficient = 123_456_789_012_345_678_901_234_567_890_i128;
+        let converter = TableConverter::new(false, false, None);
+        let error = converter
+            .convert_collected_batches(vec![
+                fixed_decimal_batch(coefficient, 0),
+                fixed_decimal_batch(1, 38),
+            ])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("incompatible Arrow batch field metadata at column 0"),
+            "{error}"
+        );
+        assert!(!error.contains(&coefficient.to_string()), "{error}");
+    }
+
+    #[test]
+    fn collection_conversion_failure_permanently_fails_iterator() {
+        Python::initialize();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("d", DataType::Utf8, true).with_metadata(metadata("DECFLOAT", &[])),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec![Some("1E0")]))],
+        )
+        .unwrap();
+        let mut iterator = new_iterator(stream_ptr_from_batches(vec![batch], schema));
+
+        Python::attach(|py| {
+            let error = iterator.collect_batches(py).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported Snowflake type: DECFLOAT")
+            );
+            let retry_error = iterator.collect_batches(py).unwrap_err();
+            let next_error = iterator.__next__(py).unwrap_err();
+            assert!(retry_error.to_string().contains(COLLECTION_FAILED));
+            assert!(next_error.to_string().contains(COLLECTION_FAILED));
+        });
     }
 
     #[test]

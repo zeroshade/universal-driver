@@ -110,11 +110,11 @@ bool CArrowStreamIterator::loadNextBatch() {
     return false;
   }
 
-  m_rowCount = m_currentArray->length;
-  logger->debug(__FILE__, __func__, __LINE__, "Loaded batch with %lld rows", m_rowCount);
+  const int64_t rowCount = m_currentArray->length;
+  logger->debug(__FILE__, __func__, __LINE__, "Loaded batch with %lld rows", rowCount);
 
   // Handle empty batches
-  if (m_rowCount == 0) {
+  if (rowCount == 0) {
     return loadNextBatch();  // Try next batch
   }
 
@@ -140,13 +140,15 @@ bool CArrowStreamIterator::loadNextBatch() {
     return false;
   }
 
-  // Initialize column converters for this batch
-  initColumnConverters();
+  if (!initColumnConverters()) {
+    return false;
+  }
 
+  m_rowCount = rowCount;
   return true;
 }
 
-void CArrowStreamIterator::initColumnConverters() {
+bool CArrowStreamIterator::initColumnConverters() {
   m_columnConverters.clear();
   m_columnConverters.reserve(m_columnCount);
 
@@ -161,33 +163,27 @@ void CArrowStreamIterator::initColumnConverters() {
           Logger::formatString("[Snowflake Exception] Failed to create converter for column %lld", i);
       logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
       PyErr_SetString(PyExc_Exception, errorInfo.c_str());
-      return;
+      return false;
     }
     m_columnConverters.push_back(converter);
   }
 
   logger->debug(__FILE__, __func__, __LINE__, "Initialized %zu column converters",
                 m_columnConverters.size());
+  return true;
 }
 
 ReturnVal CArrowStreamIterator::next() {
   while (m_currentRowIndex >= m_rowCount) {
     if (!loadNextBatch()) {
+      SF_CHECK_PYTHON_ERR()
       return ReturnVal(nullptr, nullptr);
     }
   }
 
   PyObject* row = buildRowObject();
   if (row == nullptr) {
-    if (py::checkPyError()) {
-      PyObject *type, *val, *traceback;
-      PyErr_Fetch(&type, &val, &traceback);
-      PyErr_Clear();
-      m_currentPyException.reset(val);
-      Py_XDECREF(type);
-      Py_XDECREF(traceback);
-      return ReturnVal(nullptr, m_currentPyException.get());
-    }
+    SF_CHECK_PYTHON_ERR()
     return ReturnVal(nullptr, nullptr);
   }
 

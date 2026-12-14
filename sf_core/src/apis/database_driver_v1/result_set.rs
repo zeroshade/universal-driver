@@ -405,11 +405,14 @@ fn row_types_to_columns(row_types: &[RowType]) -> Vec<ColumnMetadata> {
         .iter()
         .map(|rt| {
             // `vectorDimension` is what the decoders validate and use, so a
-            // VECTOR column must not be rebuilt from the other field.
-            let dimension = rt
-                .vector_dimension
-                .or(rt.dimension.filter(|&d| d > 0))
-                .map(|v| v as i64);
+            // VECTOR column is not rebuilt from the catalog dimension: one
+            // without it stays without it.
+            let dimension = if rt.type_.eq_ignore_ascii_case("vector") {
+                rt.vector_dimension
+            } else {
+                rt.dimension.filter(|&d| d > 0).or(rt.vector_dimension)
+            }
+            .map(|v| v as i64);
             ColumnMetadata {
                 name: rt.name.clone(),
                 r#type: rt.type_.clone(),
@@ -1671,6 +1674,32 @@ mod tests {
         .expect("fixture must deserialize");
         let descriptor = response_to_descriptor(&data, &WrapperPresets::jdbc());
         assert_eq!(descriptor.rows_affected, Some(0));
+    }
+
+    #[test]
+    fn row_types_to_columns_takes_a_vector_dimension_only_from_vector_dimension() {
+        use crate::rest::snowflake::query_response::RowType;
+
+        let column = |type_: &str, dimension, vector_dimension| RowType {
+            name: "c".to_string(),
+            type_: type_.to_string(),
+            nullable: true,
+            dimension,
+            vector_dimension,
+            ..Default::default()
+        };
+        let dimensions: Vec<_> = row_types_to_columns(&[
+            // The decoders reject a VECTOR without `vectorDimension`; rebuilt
+            // metadata must not supply one.
+            column("vector", Some(3), None),
+            column("vector", Some(3), Some(4)),
+            column("array", Some(3), None),
+        ])
+        .iter()
+        .map(|column| column.dimension)
+        .collect();
+
+        assert_eq!(dimensions, [None, Some(4), Some(3)]);
     }
 
     #[test]

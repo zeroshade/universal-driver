@@ -692,15 +692,6 @@ impl Data {
                     }
                 }
                 (Some(rowset), Some(rowtype), None) => RowsetData::JsonRowset { rowset, rowtype },
-                (rowset, _, chunk_download_data)
-                    if rowset.as_ref().is_some_and(|rows| !rows.is_empty())
-                        || chunk_download_data
-                            .as_ref()
-                            .is_some_and(|chunks| !chunks.is_empty()) =>
-                {
-                    tracing::error!("JSON result has rows but no rowtype or no inline rowset");
-                    RowsetData::Incomplete
-                }
                 _ => {
                     tracing::error!("Rowset and/or rowtype are missing for JSON result format");
                     RowsetData::NoData

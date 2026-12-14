@@ -72,6 +72,12 @@ impl ParseChunk for JsonChunkParser {
         expected_rows: Option<i32>,
     ) -> Result<Vec<RecordBatch>, ArrowError> {
         let expected_cols = self.row_types.len();
+        // No body can match it, so it is not reported as a damaged one.
+        if expected_rows.is_some_and(|rows| rows < 0) {
+            return Err(ArrowError::InvalidArgumentError(
+                "advertised row count is negative".to_string(),
+            ));
+        }
         // Checked before the builders exist: a VECTOR column reserves its whole
         // dimension per row of capacity. A chunk with rows stops this scan at
         // its first bracket.
@@ -83,15 +89,10 @@ impl ParseChunk for JsonChunkParser {
         }
         // A DatabaseFetchChunk request that omits `columns` reaches here with rows
         // and no builders to decode them into.
-        // Neither is a damaged body, so neither is worth a second download.
+        // Not a damaged body, so not worth a second download.
         if expected_cols == 0 {
             return Err(ArrowError::InvalidArgumentError(
                 "chunk has data but no column metadata".to_string(),
-            ));
-        }
-        if expected_rows.is_some_and(|rows| rows < 0) {
-            return Err(ArrowError::InvalidArgumentError(
-                "advertised row count is negative".to_string(),
             ));
         }
 
@@ -631,11 +632,18 @@ impl ColumnBuilder {
     }
 
     pub(super) fn push_null(&mut self) -> Result<(), ArrowError> {
-        if let ColumnBuilder::Vector {
-            dimension, values, ..
-        } = self
-        {
-            check_vector_room(values, *dimension)?;
+        match self {
+            ColumnBuilder::Vector {
+                dimension, values, ..
+            } => check_vector_room(values, *dimension)?,
+            ColumnBuilder::Fixed {
+                storage: FixedStorage::I128 { builder },
+                ..
+            }
+            | ColumnBuilder::IntervalDaySecond {
+                storage: IntervalDaySecondStorage::I128 { builder },
+            } => check_decimal_room(builder)?,
+            _ => {}
         }
         match self {
             ColumnBuilder::Fixed { storage, .. } => match storage {
@@ -733,6 +741,7 @@ impl ColumnBuilder {
                     builder.append_value(v);
                 }
                 FixedStorage::I128 { builder } => {
+                    check_decimal_room(builder)?;
                     let v = parse_i128_from_bytes(cell, *scale)?;
                     check_fixed_precision(v, *limit, *precision)?;
                     builder.append_value(v);
@@ -762,10 +771,9 @@ impl ColumnBuilder {
                     b"true" | b"TRUE" | b"True" | b"1" => true,
                     b"false" | b"FALSE" | b"False" | b"0" => false,
                     _ => {
-                        let s = String::from_utf8_lossy(cell);
-                        if s.eq_ignore_ascii_case("true") {
+                        if text.eq_ignore_ascii_case("true") {
                             true
-                        } else if s.eq_ignore_ascii_case("false") {
+                        } else if text.eq_ignore_ascii_case("false") {
                             false
                         } else {
                             return Err(ArrowError::InvalidArgumentError(
@@ -859,6 +867,7 @@ impl ColumnBuilder {
             }
             ColumnBuilder::IntervalDaySecond { storage } => match storage {
                 IntervalDaySecondStorage::I128 { builder } => {
+                    check_decimal_room(builder)?;
                     let nanoseconds = parse_int_bytes::<i128>(cell)?;
                     builder.append_value(nanoseconds);
                 }
@@ -1146,6 +1155,48 @@ fn push_vector_placeholders(values: &mut VectorValuesBuilder, dimension: usize) 
     }
 }
 
+/// A Decimal128 value is sixteen bytes however small its cell, so a chunk
+/// under the download cap can still ask for more than one array should hold.
+fn check_decimal_room(
+    builder: &arrow::array::PrimitiveBuilder<Decimal128Type>,
+) -> Result<(), ArrowError> {
+    if (builder.values_slice().len() + 1).saturating_mul(16) > i32::MAX as usize {
+        return Err(ArrowError::InvalidArgumentError(
+            "numeric column exceeds 2 GiB in one chunk".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Collects at most `limit` elements of a JSON array as their tokens and counts
+/// the rest without keeping them, so an oversized array costs no memory.
+struct BoundedTokens {
+    limit: usize,
+}
+
+impl<'de> serde::de::Visitor<'de> for BoundedTokens {
+    type Value = (Vec<&'de serde_json::value::RawValue>, usize);
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a JSON array")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut tokens = Vec::with_capacity(self.limit);
+        while tokens.len() < self.limit {
+            match seq.next_element()? {
+                Some(token) => tokens.push(token),
+                None => return Ok((tokens, 0)),
+            }
+        }
+        let mut extra = 0;
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+            extra += 1;
+        }
+        Ok((tokens, extra))
+    }
+}
+
 /// A null VECTOR takes a few bytes on the wire and its whole dimension once
 /// decoded, so a small chunk can ask for more than one array should hold.
 fn check_vector_room(values: &VectorValuesBuilder, dimension: usize) -> Result<(), ArrowError> {
@@ -1172,14 +1223,18 @@ fn push_vector_value(
     // Elements stay as their tokens: a number too small for f64 parses to a
     // zero that only the token can tell from a real one. The JSON error quotes
     // a cell of the wrong type, so it is not kept.
-    let elems: Vec<&serde_json::value::RawValue> = serde_json::from_slice(cell).map_err(|_| {
-        ArrowError::InvalidArgumentError("VECTOR value must be a JSON array".to_string())
-    })?;
+    let mut cell = serde_json::Deserializer::from_slice(cell);
+    let (elems, extra) =
+        serde::Deserializer::deserialize_seq(&mut cell, BoundedTokens { limit: dimension })
+            .and_then(|parsed| cell.end().map(|()| parsed))
+            .map_err(|_| {
+                ArrowError::InvalidArgumentError("VECTOR value must be a JSON array".to_string())
+            })?;
     check_vector_room(values, dimension)?;
-    if elems.len() != dimension {
+    if elems.len() + extra != dimension {
         return Err(ArrowError::InvalidArgumentError(format!(
             "VECTOR expected {dimension} elements, got {}",
-            elems.len()
+            elems.len() + extra
         )));
     }
     // VECTOR(INT) elements are i32 and VECTOR(FLOAT) elements are f32 on the
@@ -1199,8 +1254,9 @@ fn push_vector_value(
             for elem in elems {
                 let token = elem.get();
                 // Only a number starts this way; the float parser would also
-                // take words such as `inf`.
-                let v: f64 = token
+                // take words such as `inf`. Parsed as f32 directly: rounding
+                // through f64 first can land on the wrong side of a midpoint.
+                let narrowed: f32 = token
                     .parse()
                     .ok()
                     .filter(|_| token.starts_with(|c: char| c == '-' || c.is_ascii_digit()))
@@ -1209,7 +1265,6 @@ fn push_vector_value(
                             "VECTOR(FLOAT) element must be a JSON number".to_string(),
                         )
                     })?;
-                let narrowed = v as f32;
                 // Outside f32 in either direction: too large, or a nonzero
                 // significand too small to be anything but zero.
                 let significand = token.split(['e', 'E']).next().unwrap_or(token);
@@ -1567,14 +1622,17 @@ mod tests {
                 ),
             );
         }
-        // No body can match it, so it is not reported as a damaged one.
-        assert_eq!(
-            parser
-                .parse_chunk(br#"["1"],["2"]"#.to_vec(), Some(-1))
-                .unwrap_err()
-                .to_string(),
-            "Invalid argument error: advertised row count is negative",
-        );
+        // No body can match it, empty or not, so it is not reported as a
+        // damaged one.
+        for body in [br#"["1"],["2"]"#.as_slice(), b"", b" \n"] {
+            assert_eq!(
+                parser
+                    .parse_chunk(body.to_vec(), Some(-1))
+                    .unwrap_err()
+                    .to_string(),
+                "Invalid argument error: advertised row count is negative",
+            );
+        }
         for expected_rows in [Some(2), None] {
             let batches = parser
                 .parse_chunk(br#"["1"],["2"]"#.to_vec(), expected_rows)
@@ -2390,6 +2448,56 @@ mod tests {
                 .to_string(),
             "Invalid argument error: timestamp out of range",
         );
+    }
+
+    #[test]
+    fn vector_with_the_wrong_element_count_reports_the_count() {
+        let parser = JsonChunkParser {
+            row_types: vec![RowType::vector("v", true, 2, VectorElementType::Int32)],
+        };
+        for (cell, count) in [
+            ("[1]", 1),
+            ("[1,2,3]", 3),
+            ("[1,2,3,4,5,6,7]", 7),
+            ("[]", 0),
+        ] {
+            assert_eq!(
+                parser
+                    .parse_chunk(format!(r#"["{cell}"]"#).into_bytes(), None)
+                    .unwrap_err()
+                    .to_string(),
+                format!("Invalid argument error: VECTOR expected 2 elements, got {count}"),
+            );
+        }
+        // Past the kept elements the array is still checked as JSON.
+        assert_eq!(
+            parser
+                .parse_chunk(br#"["[1,2,3,x]"]"#.to_vec(), None)
+                .unwrap_err()
+                .to_string(),
+            "Invalid argument error: VECTOR value must be a JSON array",
+        );
+    }
+
+    #[test]
+    fn vector_float_rounds_once() {
+        // Just above the midpoint between 1.0f32 and its successor; through
+        // f64 it lands on the midpoint and rounds down.
+        let batches = parse(
+            vec![RowType::vector("v", true, 1, VectorElementType::Float32)],
+            br#"["[1.0000000596046448]"]"#,
+        );
+        let list = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::FixedSizeListArray>()
+            .unwrap();
+        let values = list
+            .values()
+            .as_any()
+            .downcast_ref::<arrow::array::Float32Array>()
+            .unwrap();
+        assert_eq!(values.value(0), f32::from_bits(1.0f32.to_bits() + 1));
     }
 
     #[test]

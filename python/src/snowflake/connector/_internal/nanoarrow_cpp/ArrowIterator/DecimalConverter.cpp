@@ -46,8 +46,13 @@ PyObject* NumpyDecimalConverter::toPyObject(int64_t rowIndex) const {
   if (ArrowArrayViewIsNull(m_array, rowIndex)) {
     Py_RETURN_NONE;
   }
-  int64_t val = getFixedInt64(m_array, rowIndex);
-  return PyObject_CallMethod(m_context, "FIXED_to_numpy_float64", "Li", val, m_scale);
+  const ScaledInt64Text text(getFixedInt64(m_array, rowIndex), m_scale);
+  // Parse once without rounding through the caller's decimal context.
+  const double value = PyOS_string_to_double(text.value, nullptr, nullptr);
+  if (value == -1.0 && PyErr_Occurred()) {
+    return nullptr;
+  }
+  return PyObject_CallMethod(m_context, "REAL_to_numpy_float64", "d", value);
 }
 
 DecimalFromDecimalConverter::DecimalFromDecimalConverter(PyObject* context, ArrowArrayView* array,

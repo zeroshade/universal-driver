@@ -69,7 +69,7 @@ class CArrowStreamIterator {
   /**
    * Initialize column converters for the current batch
    */
-  void initColumnConverters();
+  bool initColumnConverters();
 
   /**
    * Build a Python tuple or dict for the current row, returning a new reference.

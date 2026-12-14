@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ctypes
-import errno
 import locale
 
 from datetime import timedelta
@@ -55,6 +54,16 @@ def _export_batches(*batches: pa.RecordBatch) -> ArrowArrayStream:
     return stream
 
 
+def _export_stream_with_late_error(batch: pa.RecordBatch) -> ArrowArrayStream:
+    def batches():
+        yield batch
+        raise OSError("second Arrow batch read failed")
+
+    stream = ArrowArrayStream()
+    pa.RecordBatchReader.from_batches(batch.schema, batches())._export_to_c(ctypes.addressof(stream))
+    return stream
+
+
 def _rows(use_numpy: bool, *batches: pa.RecordBatch) -> list[tuple]:
     stream = _export_batches(*batches)
     return list(ArrowStreamIterator(ctypes.addressof(stream), ArrowConverterContext(), use_numpy=use_numpy))
@@ -81,15 +90,44 @@ def test_cython_fixed_in_range_rows_match_int64(scale, use_numpy):
     assert [type(row[0]) for row in actual] == [type(row[0]) for row in expected]
 
 
+@pytest.mark.parametrize("with_default", [False, True], ids=["next", "next-with-default"])
+def test_cython_rows_raise_on_late_stream_error(with_default):
+    batch = _fixed_batch([1], 0, decimal=False)
+    stream = _export_stream_with_late_error(batch)
+    iterator = ArrowStreamIterator(ctypes.addressof(stream), ArrowConverterContext())
+    try:
+        assert next(iterator) == (1,)
+        default = (None,) if with_default else ()
+        with pytest.raises(InterfaceError, match="second Arrow batch read failed"):
+            next(iterator, *default)
+    finally:
+        del iterator
+
+    stream = _export_batches(batch)
+    iterator = ArrowStreamIterator(ctypes.addressof(stream), ArrowConverterContext())
+    try:
+        assert next(iterator) == (1,)
+        with pytest.raises(StopIteration):
+            next(iterator)
+    finally:
+        del iterator
+
+
 @pytest.mark.parametrize("decimal", [False, True], ids=["int64", "decimal128"])
-def test_cython_fixed_scaled_rows_ignore_decimal_context(decimal):
+@pytest.mark.parametrize("use_numpy", [False, True], ids=["decimal-context", "numpy"])
+def test_cython_fixed_scaled_rows_ignore_decimal_context(decimal, use_numpy):
+    np = pytest.importorskip("numpy") if use_numpy else None
     batch = _fixed_batch([12345, -12340, None], 2, decimal=decimal)
     with localcontext(prec=3) as context:
         context.traps[Inexact] = True
-        rows = _rows(False, batch)
+        rows = _rows(use_numpy, batch)
 
-    assert rows == [(Decimal("123.45"),), (Decimal("-123.40"),), (None,)]
-    assert rows[1][0].as_tuple() == Decimal("-123.40").as_tuple()
+    if np is not None:
+        assert rows == [(123.45,), (-123.4,), (None,)]
+        assert all(isinstance(value, np.float64) for (value,) in rows[:2])
+    else:
+        assert rows == [(Decimal("123.45"),), (Decimal("-123.40"),), (None,)]
+        assert rows[1][0].as_tuple() == Decimal("-123.40").as_tuple()
 
 
 @pytest.mark.parametrize("decimal_comma", [False, True], ids=["decimal-point", "decimal-comma"])
@@ -346,24 +384,41 @@ def test_collect_simple_intervals_preserves_wide_nanoseconds(use_core_arrow, wid
 
 def test_cython_failed_collection_preparation_cannot_be_retried():
     wide = _fixed_batch([INT64_MAX + 1], 0, decimal=True)
-    stream = _export_batches(wide)
-    next_callback = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-    get_next = next_callback(stream.get_next)
-    reads = 0
-
-    @next_callback
-    def fail_second_read(stream_ptr, array_ptr):
-        nonlocal reads
-        reads += 1
-        return errno.EIO if reads == 2 else get_next(stream_ptr, array_ptr)
-
-    stream.get_next = ctypes.cast(fail_second_read, ctypes.c_void_p).value
+    stream = _export_stream_with_late_error(wide)
     iterator = _table_iterator(stream, number_to_decimal=False)
+    try:
+        with pytest.raises(InterfaceError, match="second Arrow batch read failed"):
+            iterator.collect_batches()
+        with pytest.raises(InterfaceError, match="earlier Arrow batch collection failed"):
+            iterator.collect_batches()
+    finally:
+        del iterator
 
-    with pytest.raises(InterfaceError, match="error getting next batch"):
-        iterator.collect_batches()
-    with pytest.raises(InterfaceError, match="earlier Arrow batch collection failed"):
-        iterator.collect_batches()
+
+def test_failed_collection_drain_permanently_fails_iterator(use_core_arrow):
+    batch = _fixed_batch([1], 0, decimal=False)
+    stream = _export_stream_with_late_error(batch)
+    context = ArrowConverterContext()
+    iterator = create_table_iterator(ctypes.addressof(stream), context=context, use_core_arrow=use_core_arrow)
+    try:
+        with pytest.raises(InterfaceError, match="second Arrow batch read failed"):
+            iterator.collect_batches()
+        with pytest.raises(InterfaceError, match="earlier Arrow batch collection failed"):
+            iterator.collect_batches()
+        with pytest.raises(InterfaceError, match="earlier Arrow batch collection failed"):
+            next(iterator, None)
+    finally:
+        del iterator
+
+    stream = _export_batches(batch)
+    iterator = create_table_iterator(ctypes.addressof(stream), context=context, use_core_arrow=use_core_arrow)
+    try:
+        assert iterator.collect_batches() == [batch]
+        assert iterator.collect_batches() == []
+        with pytest.raises(StopIteration):
+            next(iterator)
+    finally:
+        del iterator
 
 
 @pytest.mark.parametrize("metadata_scale", [None, b"0", b"5"], ids=["missing", "zero", "nonzero"])

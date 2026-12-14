@@ -65,6 +65,8 @@ class CArrowStreamTableIterator {
   /** Resolve decimal widths for all remaining batches before any lossy conversion. */
   void prepareCollection();
 
+  void failCollection();
+
   /**
    * Raw pointer (as uintptr_t) to the converted ArrowArray for the
    * current batch.  Valid only immediately after next() returns Py_True.
