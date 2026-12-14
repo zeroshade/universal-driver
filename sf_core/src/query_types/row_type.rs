@@ -140,6 +140,45 @@ pub enum VectorElementType {
 }
 
 impl RowType {
+    /// Rejects column metadata the result decoders cannot represent. The error
+    /// is a message naming the column.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            RowType::Fixed {
+                name,
+                precision,
+                scale,
+                ..
+            } if !(1..=38).contains(precision) || scale > precision => Err(format!(
+                "FIXED column '{name}' has precision {precision} and scale {scale}; \
+                 precision must be 1 to 38 and scale at most the precision"
+            )),
+            RowType::Time { name, scale, .. }
+            | RowType::TimestampNtz { name, scale, .. }
+            | RowType::TimestampLtz { name, scale, .. }
+            | RowType::TimestampTz { name, scale, .. }
+                if *scale > 9 =>
+            {
+                Err(format!(
+                    "{} column '{name}' has scale {scale}; the most is 9",
+                    match self {
+                        RowType::Time { .. } => "TIME",
+                        RowType::TimestampNtz { .. } => "TIMESTAMP_NTZ",
+                        RowType::TimestampLtz { .. } => "TIMESTAMP_LTZ",
+                        _ => "TIMESTAMP_TZ",
+                    }
+                ))
+            }
+            RowType::Vector {
+                name, dimension, ..
+            } if i32::try_from(*dimension).is_err() => Err(format!(
+                "VECTOR column '{name}' has dimension {dimension}; the most is {}",
+                i32::MAX
+            )),
+            _ => Ok(()),
+        }
+    }
+
     pub fn fixed(name: &str, nullable: bool, precision: u64, scale: u64) -> Self {
         RowType::Fixed {
             name: name.to_string(),

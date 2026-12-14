@@ -4,7 +4,7 @@ use crate::file_manager::SourceCompressionParam;
 use crate::sensitive::SensitiveString;
 use crate::{file_manager, query_types};
 use serde::Deserialize;
-use snafu::{OptionExt, Snafu, ensure};
+use snafu::{OptionExt, Snafu};
 use std::collections::HashMap;
 // TODO: Delete all unused fields when we are sure they are not needed
 
@@ -669,16 +669,20 @@ impl Data {
                     RowsetData::NoData
                 }
             },
-            Some("json") => match (self.rowset, self.row_type) {
-                (Some(rowset), Some(rowtype)) => match chunk_download_data {
-                    Some(chunk_download_data) => RowsetData::JsonMultiChunk {
-                        rowset,
+            Some("json") => match (self.rowset, self.row_type, chunk_download_data) {
+                // Remote chunks stand on their own: an absent inline rowset is
+                // an empty one, not an empty result.
+                (rowset, Some(rowtype), Some(chunk_download_data))
+                    if rowset.is_some() || !chunk_download_data.is_empty() =>
+                {
+                    RowsetData::JsonMultiChunk {
+                        rowset: rowset.unwrap_or_default(),
                         rowtype,
                         chunk_download_data,
-                    },
-                    None => RowsetData::JsonRowset { rowset, rowtype },
-                },
-                (rowset, None)
+                    }
+                }
+                (Some(rowset), Some(rowtype), None) => RowsetData::JsonRowset { rowset, rowtype },
+                (rowset, None, chunk_download_data)
                     if rowset.as_ref().is_some_and(|rows| !rows.is_empty())
                         || chunk_download_data
                             .as_ref()
@@ -931,26 +935,20 @@ fn geo_representation(underlying_type: &str) -> query_types::GeoRepresentation {
     }
 }
 
-/// The scale of a TIME or timestamp column, which counts fractional-second
-/// digits and so stops at nanoseconds.
-fn fractional_second_scale(value: &RowType, name: &str) -> Result<u64, QueryResponseError> {
-    let scale = value.scale.unwrap_or(9);
-    ensure!(
-        scale <= 9,
-        InvalidFormatSnafu {
-            message: format!(
-                "{} column '{name}' has scale {scale}; the most is 9",
-                value.type_.to_uppercase(),
-            ),
-        }
-    );
-    Ok(scale)
-}
-
 impl TryFrom<&RowType> for query_types::RowType {
     type Error = QueryResponseError;
 
     fn try_from(value: &RowType) -> Result<Self, Self::Error> {
+        let row_type = unvalidated_row_type(value)?;
+        row_type
+            .validate()
+            .map_err(|message| InvalidFormatSnafu { message }.build())?;
+        Ok(row_type)
+    }
+}
+
+fn unvalidated_row_type(value: &RowType) -> Result<query_types::RowType, QueryResponseError> {
+    {
         let name = value.name.clone();
         let nullable = value.nullable;
         let effective_type = value
@@ -989,15 +987,6 @@ impl TryFrom<&RowType> for query_types::RowType {
                         "row type -> scale for FIXED/NUMBER/NUMERIC/DECIMAL column '{name}'"
                     ),
                 })?;
-                ensure!(
-                    (1..=38).contains(&precision) && scale <= precision,
-                    InvalidFormatSnafu {
-                        message: format!(
-                            "FIXED column '{name}' has precision {precision} and scale {scale}; \
-                             precision must be 1 to 38 and scale at most the precision"
-                        ),
-                    }
-                );
 
                 Ok(query_types::RowType::fixed(
                     &name, nullable, precision, scale,
@@ -1006,20 +995,20 @@ impl TryFrom<&RowType> for query_types::RowType {
             "REAL" => Ok(query_types::RowType::real(&name, nullable)),
             "DATE" => Ok(query_types::RowType::date(&name, nullable)),
             "TIMESTAMP_NTZ" => {
-                let scale = fractional_second_scale(value, &name)?;
+                let scale = value.scale.unwrap_or(9);
                 Ok(query_types::RowType::timestamp_ntz(&name, nullable, scale))
             }
             "TIMESTAMP_LTZ" => {
-                let scale = fractional_second_scale(value, &name)?;
+                let scale = value.scale.unwrap_or(9);
                 Ok(query_types::RowType::timestamp_ltz(&name, nullable, scale))
             }
             "TIMESTAMP_TZ" => {
-                let scale = fractional_second_scale(value, &name)?;
+                let scale = value.scale.unwrap_or(9);
                 Ok(query_types::RowType::timestamp_tz(&name, nullable, scale))
             }
             "BOOLEAN" => Ok(query_types::RowType::boolean(&name, nullable)),
             "TIME" => {
-                let scale = fractional_second_scale(value, &name)?;
+                let scale = value.scale.unwrap_or(9);
                 Ok(query_types::RowType::time(&name, nullable, scale))
             }
             "BINARY" => {
@@ -1620,6 +1609,27 @@ mod tests {
                 matches!(response.data.into_rowset_data(), RowsetData::MissingRowtype),
                 "{payload}",
             );
+        }
+        // Remote chunks with a rowtype are a result whether or not an inline
+        // rowset came with them.
+        for rowset in ["", r#""rowset": null,"#] {
+            let json = format!(
+                r#"{{"data": {{"queryResultFormat": "json", {rowset}
+                    "rowtype": [{{"name": "C", "type": "text", "nullable": true}}],
+                    "chunks": [{{"url": "https://example.com/c", "rowCount": 1, "uncompressedSize": 5, "compressedSize": 5}}]
+                }}, "success": true}}"#
+            );
+            let response: Response = serde_json::from_str(&json).unwrap();
+            let RowsetData::JsonMultiChunk {
+                rowset,
+                chunk_download_data,
+                ..
+            } = response.data.into_rowset_data()
+            else {
+                panic!("expected remote chunks: {json}");
+            };
+            assert!(rowset.is_empty());
+            assert_eq!(chunk_download_data.len(), 1);
         }
         // Nothing to decode, so nothing is lost.
         let json = r#"{"data": {"queryResultFormat": "json", "rowset": []}, "success": true}"#;

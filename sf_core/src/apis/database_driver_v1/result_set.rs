@@ -897,7 +897,7 @@ mod tests {
         "queryResultFormat": "json",
         "rowset": [["1", "alice"], ["2", "bob"]],
         "rowtype": [
-            {"name": "ID", "type": "FIXED", "nullable": false, "precision": 18, "scale": 0},
+            {"name": "ID", "type": "FIXED", "nullable": false, "precision": 38, "scale": 0},
             {"name": "NAME", "type": "TEXT", "nullable": true, "length": 100, "byteLength": 400}
         ]
     }"#;
@@ -906,7 +906,7 @@ mod tests {
     const ARROW_DATA: &str = r#"{
         "queryResultFormat": "arrow",
         "rowtype": [
-            {"name": "ID", "type": "FIXED", "nullable": false, "precision": 18, "scale": 0},
+            {"name": "ID", "type": "FIXED", "nullable": false, "precision": 38, "scale": 0},
             {"name": "NAME", "type": "TEXT", "nullable": true, "length": 100, "byteLength": 400}
         ]
     }"#;

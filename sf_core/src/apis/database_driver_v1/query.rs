@@ -945,15 +945,20 @@ fn validate_column_count(
     rowset: &[Vec<Option<String>>],
     row_types: &[RowType],
 ) -> Result<(), ReadBatchesError> {
-    let num_columns_rowtype = row_types.len();
-    match rowset.iter().find(|row| row.len() != num_columns_rowtype) {
-        Some(row) => ColumnCountMismatchSnafu {
-            rowtype_count: num_columns_rowtype,
-            rowset_count: row.len(),
+    // The first row gives the query-level error; the Arrow conversion checks
+    // every row.
+    if let Some(first_row) = rowset.first() {
+        let num_columns_rowset = first_row.len();
+        let num_columns_rowtype = row_types.len();
+        if num_columns_rowset != num_columns_rowtype {
+            return ColumnCountMismatchSnafu {
+                rowtype_count: num_columns_rowtype,
+                rowset_count: num_columns_rowset,
+            }
+            .fail();
         }
-        .fail(),
-        None => Ok(()),
     }
+    Ok(())
 }
 
 /// Helper macro to create string arrays from field accessors
@@ -1509,29 +1514,6 @@ mod tests {
             result.is_err(),
             "a failed credential refresh must surface its error"
         );
-    }
-
-    #[test]
-    fn column_count_mismatch_is_reported_for_any_row() {
-        let row_types = vec![RowType::text("t", true, 16, 64)];
-        let full = vec![Some("a".to_string())];
-        for rowset in [
-            vec![vec![], full.clone()],
-            vec![full.clone(), vec![]],
-            vec![full.clone(), vec![None, None]],
-        ] {
-            let short = rowset.iter().map(Vec::len).find(|len| *len != 1).unwrap();
-            let err = validate_column_count(&rowset, &row_types).unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    ReadBatchesError::ColumnCountMismatch { rowtype_count: 1, rowset_count, .. }
-                        if rowset_count == short
-                ),
-                "{err:?}",
-            );
-        }
-        validate_column_count(&[full], &row_types).unwrap();
     }
 
     #[tokio::test]

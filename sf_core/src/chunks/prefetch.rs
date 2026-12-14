@@ -94,9 +94,9 @@ pub(super) async fn download_and_parse<P: ParseChunk>(
             Err(e) => return Err(e),
         };
         match (parsed, retry.take()) {
-            // The error is not logged: a cell that fails conversion is quoted in it.
+            // The error is not logged: a JSON syntax error quotes the row.
             (Err(_), Some(again)) => {
-                tracing::warn!("Result chunk failed to decode; downloading it again");
+                tracing::debug!("Result chunk failed to decode; downloading it again");
                 data = again;
             }
             (parsed, _) => return parsed,

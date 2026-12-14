@@ -502,12 +502,15 @@ impl TryFrom<ChunkDataWithDescriptor> for ResultSetGetChunksResponse {
             InlineData::ArrowIpc(_) => chunk_data
                 .remote_chunks
                 .iter()
-                .try_fold(0i64, |rows, chunk| Some(rows + i64::from(chunk.row_count?)))
+                .try_fold(0i64, |rows, chunk| {
+                    let count = chunk.row_count.filter(|count| *count >= 0)?;
+                    rows.checked_add(i64::from(count))
+                })
                 .zip(descriptor.payload_rows)
                 .and_then(|(remote_rows, payload_rows)| {
-                    i32::try_from(payload_rows - remote_rows).ok()
+                    u32::try_from(payload_rows.checked_sub(remote_rows)?).ok()
                 })
-                .filter(|rows| *rows >= 0),
+                .and_then(|rows| i32::try_from(rows).ok()),
             InlineData::SchemaOnly(_) => Some(0),
             InlineData::None => None,
         };
@@ -927,6 +930,15 @@ mod tests {
         );
         assert_eq!(
             inline_count(arrow(), vec![remote(None)], None, Some(9), Some(9)),
+            None
+        );
+        // A negative count would otherwise add rows to the inline chunk.
+        assert_eq!(
+            inline_count(arrow(), vec![remote(Some(-1))], None, Some(3), Some(3)),
+            None
+        );
+        assert_eq!(
+            inline_count(arrow(), vec![], None, Some(-1), Some(-1)),
             None
         );
     }
