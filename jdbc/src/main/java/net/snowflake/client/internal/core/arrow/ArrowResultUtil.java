@@ -1,7 +1,6 @@
 package net.snowflake.client.internal.core.arrow;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.util.TimeZone;
@@ -34,12 +33,13 @@ public class ArrowResultUtil {
   public static Duration getDurationFromNanos(BigDecimal numNanos) {
     int sign = numNanos.signum();
     numNanos = numNanos.abs();
+    BigDecimal[] secondsAndNanos = numNanos.divideAndRemainder(NANO_IN_SECOND);
+    long seconds = secondsAndNanos[0].longValueExact();
+    // Reject sub-nanosecond values rather than rounding them to Duration's precision.
+    long nanos = secondsAndNanos[1].longValueExact();
     // Duration.ofSeconds overflows on negative second values, so convert the magnitude and
     // re-apply the sign via negated().
-    Duration duration =
-        Duration.ofSeconds(
-            numNanos.divide(NANO_IN_SECOND, RoundingMode.FLOOR).longValueExact(),
-            numNanos.remainder(NANO_IN_SECOND).longValueExact());
+    Duration duration = Duration.ofSeconds(seconds, nanos);
     return sign >= 0 ? duration : duration.negated();
   }
 

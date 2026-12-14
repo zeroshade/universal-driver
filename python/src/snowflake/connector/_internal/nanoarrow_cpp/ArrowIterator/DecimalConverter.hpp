@@ -36,7 +36,7 @@ class DecimalFromDecimalConverter : public DecimalBaseConverter {
 
 class DecimalFromIntConverter : public DecimalBaseConverter {
  public:
-  explicit DecimalFromIntConverter(ArrowArrayView* array, int precision, int scale);
+  DecimalFromIntConverter(ArrowArrayView* array, int scale);
 
   PyObject* toPyObject(int64_t rowIndex) const override;
 
@@ -47,8 +47,7 @@ class DecimalFromIntConverter : public DecimalBaseConverter {
 
 class NumpyDecimalConverter : public IColumnConverter {
  public:
-  explicit NumpyDecimalConverter(ArrowArrayView* array, int precision, int scale,
-                                 PyObject* context);
+  NumpyDecimalConverter(ArrowArrayView* array, int scale, PyObject* context);
 
   PyObject* toPyObject(int64_t rowIndex) const override;
 

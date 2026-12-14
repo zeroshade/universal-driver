@@ -26,7 +26,7 @@ py::UniqueRef& DecimalBaseConverter::initPyDecimalConstructor() {
   return pyDecimalConstructor;
 }
 
-DecimalFromIntConverter::DecimalFromIntConverter(ArrowArrayView* array, int /* precision */, int scale)
+DecimalFromIntConverter::DecimalFromIntConverter(ArrowArrayView* array, int scale)
     : m_array(array), m_scale(scale) {}
 
 PyObject* DecimalFromIntConverter::toPyObject(int64_t rowIndex) const {
@@ -38,8 +38,7 @@ PyObject* DecimalFromIntConverter::toPyObject(int64_t rowIndex) const {
   return PyObject_CallFunction(m_pyDecimalConstructor.get(), "s", text.value);
 }
 
-NumpyDecimalConverter::NumpyDecimalConverter(ArrowArrayView* array, int /* precision */, int scale,
-                                             PyObject* context)
+NumpyDecimalConverter::NumpyDecimalConverter(ArrowArrayView* array, int scale, PyObject* context)
     : m_array(array), m_scale(scale), m_context(context) {}
 
 PyObject* NumpyDecimalConverter::toPyObject(int64_t rowIndex) const {

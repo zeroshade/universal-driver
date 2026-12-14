@@ -66,6 +66,27 @@ public class DecimalToScaledFixedConverterTest extends BaseConverterTest {
   }
 
   @Test
+  public void shouldConvertScaledWholeNanosAndRejectFractionalNanos() {
+    Map<String, String> meta = fixedFieldMeta();
+    meta.put("logicalType", "INTERVAL_DAY_TIME");
+    meta.put("precision", "9");
+    meta.put("scale", "9");
+    try (Column vector = ColumnBuilder.decimal("col_interval", PRECISION, 1, meta)) {
+      ColumnBuilder.set(vector, 0, new BigDecimal("500000000.0"));
+      ColumnBuilder.set(vector, 1, new BigDecimal("-500000000.0"));
+      ColumnBuilder.set(vector, 2, new BigDecimal("1000000000.0"));
+      ColumnBuilder.set(vector, 3, new BigDecimal("1000000000.1"));
+      ColumnBuilder.setValueCount(vector, 4);
+
+      ArrowVectorConverter converter = ArrowVectorConverterUtil.initConverter(vector, this, 0);
+      assertEquals(Duration.ofMillis(500), converter.toDuration(0));
+      assertEquals(Duration.ofMillis(-500), converter.toDuration(1));
+      assertEquals(Duration.ofSeconds(1), converter.toDuration(2));
+      TestHelper.assertSFException(invalidConversionErrorCode, () -> converter.toDuration(3));
+    }
+  }
+
+  @Test
   public void shouldReturnNullDurationForNullIndex() throws Exception {
     Column vector = createNanosVector((BigDecimal) null);
     try {

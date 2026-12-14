@@ -10,6 +10,24 @@ use crate::arrow::error::{ColumnConvertSnafu, InvalidMetadataSnafu, PlanError};
 use crate::arrow::fixed_i64::{decimal128_fits_i64, decimal128_scale_matches};
 use crate::arrow::scaled_f64::scaled_f64;
 
+pub(super) const MAX_EXACT_FLOAT64_INT: i64 = 1 << 53;
+
+pub(super) fn decimal128_fits_table_int64(
+    array: &Decimal128Array,
+    nullable_unscaled: bool,
+) -> bool {
+    // Pandas uses float64 for nullable int64 columns.
+    if nullable_unscaled {
+        let limit = i128::from(MAX_EXACT_FLOAT64_INT);
+        array
+            .iter()
+            .flatten()
+            .all(|n| (-limit..=limit).contains(&n))
+    } else {
+        decimal128_fits_i64(array)
+    }
+}
+
 pub(super) fn convert(
     field: &FieldRef,
     column: ArrayRef,
@@ -21,7 +39,11 @@ pub(super) fn convert(
         return Ok((Arc::clone(field), column));
     };
     let decimal = column.as_any().downcast_ref::<Decimal128Array>();
-    if !known_fits_i64 && decimal.is_some_and(|array| !decimal128_fits_i64(array)) {
+    if !known_fits_i64
+        && decimal.is_some_and(|array| {
+            !decimal128_fits_table_int64(array, scale == 0 && array.null_count() != 0)
+        })
+    {
         return Ok((Arc::clone(field), column));
     }
 

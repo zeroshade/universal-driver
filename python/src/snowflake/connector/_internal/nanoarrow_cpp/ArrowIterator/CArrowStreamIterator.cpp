@@ -1,7 +1,9 @@
 #include "CArrowStreamIterator.hpp"
 
+#include <exception>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sf {
@@ -19,7 +21,7 @@ std::unique_ptr<CArrowStreamIterator> CArrowStreamIterator::from_stream(int64_t 
   // Validate stream pointer
   if (stream == nullptr || stream->release == nullptr) {
     std::string errorInfo = "[Snowflake Exception] Invalid ArrowArrayStream pointer";
-    logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+    logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
     PyErr_SetString(PyExc_Exception, errorInfo.c_str());
     return nullptr;
   }
@@ -32,7 +34,7 @@ std::unique_ptr<CArrowStreamIterator> CArrowStreamIterator::from_stream(int64_t 
     std::string errorInfo = Logger::formatString(
         "[Snowflake Exception] error getting schema from stream: %s, error code: %d",
         error_msg ? error_msg : "unknown", returnCode);
-    logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+    logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
     PyErr_SetString(PyExc_Exception, errorInfo.c_str());
     return nullptr;
   }
@@ -95,7 +97,7 @@ bool CArrowStreamIterator::loadNextBatch() {
       std::string errorInfo = Logger::formatString(
           "[Snowflake Exception] error getting next batch from stream: %s, error code: %d",
           error_msg ? error_msg : "unknown", returnCode);
-      logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+      logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
       PyErr_SetString(PyExc_Exception, errorInfo.c_str());
       return false;
     }
@@ -117,7 +119,7 @@ bool CArrowStreamIterator::loadNextBatch() {
     std::string errorInfo = Logger::formatString(
         "[Snowflake Exception] error initializing ArrowArrayView: %s, error code: %d",
         ArrowErrorMessage(&error), returnCode);
-    logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+    logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
     PyErr_SetString(PyExc_Exception, errorInfo.c_str());
     return false;
   }
@@ -127,7 +129,7 @@ bool CArrowStreamIterator::loadNextBatch() {
     std::string errorInfo = Logger::formatString(
         "[Snowflake Exception] error setting ArrowArrayView: %s, error code: %d",
         ArrowErrorMessage(&error), returnCode);
-    logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+    logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
     PyErr_SetString(PyExc_Exception, errorInfo.c_str());
     return false;
   }
@@ -140,8 +142,8 @@ bool CArrowStreamIterator::loadNextBatch() {
   return true;
 }
 
-bool CArrowStreamIterator::initColumnConverters() {
-  m_columnConverters.clear();
+// All row-fetch paths share this boundary; none of their Cython declarations translate C++ exceptions.
+bool CArrowStreamIterator::initColumnConverters() try {
   m_columnConverters.reserve(m_columnCount);
 
   for (int64_t i = 0; i < m_columnCount; ++i) {
@@ -150,19 +152,24 @@ bool CArrowStreamIterator::initColumnConverters() {
 
     auto converter = getConverterFromSchema(columnSchema, columnArrayView, m_context,
                                             m_useNumpy, ColumnLevel::TopLevel, logger);
+    if (PyErr_Occurred()) return false;
     if (converter == nullptr) {
-      std::string errorInfo =
-          Logger::formatString("[Snowflake Exception] Failed to create converter for column %lld", i);
-      logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
-      PyErr_SetString(PyExc_Exception, errorInfo.c_str());
+      PyErr_Format(PyExc_Exception, "[Snowflake Exception] Failed to create converter for column %lld",
+                   static_cast<long long>(i));
       return false;
     }
-    m_columnConverters.push_back(converter);
+    m_columnConverters.push_back(std::move(converter));
   }
 
   logger->debug(__FILE__, __func__, __LINE__, "Initialized %zu column converters",
                 m_columnConverters.size());
   return true;
+} catch (const std::exception& error) {
+  PyErr_SetString(PyExc_Exception, error.what());
+  return false;
+} catch (...) {
+  PyErr_SetString(PyExc_Exception, "[Snowflake Exception] unknown error while converting Arrow columns");
+  return false;
 }
 
 ReturnVal CArrowStreamIterator::next() {
@@ -196,7 +203,6 @@ PyObject* CArrowStreamIterator::nextN(int64_t size) {
     while (m_currentRowIndex >= m_rowCount) {
       if (!loadNextBatch()) {
         if (py::checkPyError()) {
-          PyList_SetSlice(pylist, collected, size, nullptr);
           Py_DECREF(pylist);
           return nullptr;
         }

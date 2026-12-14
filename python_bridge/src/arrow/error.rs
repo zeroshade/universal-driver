@@ -73,6 +73,13 @@ pub(crate) enum PlanError {
         location: Location,
     },
 
+    #[snafu(display("INTERVAL_DAY_TIME Decimal128 requires a physical scale of 0, got {scale}"))]
+    InvalidDayTimeDecimalScale {
+        scale: i8,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("missing {key} metadata for column '{column}'"))]
     MissingMetadata {
         key: String,

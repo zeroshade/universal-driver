@@ -1,14 +1,16 @@
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray};
-use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, SchemaRef};
+use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, SchemaRef};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use snafu::ResultExt;
 
 use super::{fixed, int_values, logical_type, utils};
 use crate::arrow::error::{ColumnConvertSnafu, PlanError};
-use crate::arrow::fixed_i64::{decimal128_fits_i64, is_simple_day_time_precision};
+use crate::arrow::fixed_i64::{
+    decimal128_fits_i64, is_simple_day_time_precision, validate_day_time_decimal_scale,
+};
 use crate::arrow::plan::interval_day_time_precision;
 
 #[derive(Default)]
@@ -29,72 +31,104 @@ impl DecimalWidth {
         }
 
         let mut widths = Vec::new();
+        if batches.is_empty() {
+            return Ok(widths);
+        }
+        for (index, field) in wire_schema.fields().iter().enumerate() {
+            let Some(logical) = width_logical_type(field) else {
+                continue;
+            };
+            widths.resize_with(index, Self::default);
+            widths.push(Self::resolve_column(logical, index, batches)?);
+        }
+        Ok(widths)
+    }
+
+    fn resolve_column(
+        logical: &str,
+        index: usize,
+        batches: &[RecordBatch],
+    ) -> Result<Self, PlanError> {
+        let mut width = Self::PerBatch;
+        let mut has_null = None;
+        let mut nullable_decimal = None;
         for batch in batches {
-            for (index, (field, column)) in batch
-                .schema_ref()
-                .fields()
-                .iter()
-                .zip(batch.columns())
-                .enumerate()
-            {
-                let Some(logical) = width_logical_type(field) else {
-                    continue;
-                };
-                if widths.len() <= index {
-                    widths.resize_with(batch.num_columns(), Self::default);
-                }
-                let width = &mut widths[index];
-                if matches!(width, Self::Exact(_)) {
-                    continue;
-                }
-                let narrow_type = match field.data_type() {
-                    DataType::Decimal128(_, scale) => {
-                        let scale_matches = if logical == "FIXED" {
-                            fixed::decimal_scale(field, *scale).is_some()
-                        } else {
-                            *scale == 0
+            let field = &batch.schema_ref().fields()[index];
+            let narrow_type = match field.data_type() {
+                DataType::Decimal128(_, scale) => {
+                    let array = batch.column(index).as_primitive::<Decimal128Type>();
+                    let can_narrow = if logical == "FIXED" {
+                        let Some(scale) = fixed::decimal_scale(field, *scale) else {
+                            return Ok(Self::exact(field, index, batches));
                         };
-                        if !scale_matches
-                            || !decimal128_fits_i64(column.as_primitive::<Decimal128Type>())
-                        {
-                            *width = Self::Exact(Arc::clone(field));
-                            continue;
+                        let nullable_unscaled = scale == 0
+                            && field.is_nullable()
+                            && *has_null.get_or_insert_with(|| {
+                                batches
+                                    .iter()
+                                    .any(|batch| batch.column(index).null_count() != 0)
+                            });
+                        if nullable_unscaled {
+                            nullable_decimal.get_or_insert(field);
                         }
-                        &DataType::Int64
+                        fixed::decimal128_fits_table_int64(array, nullable_unscaled)
+                    } else {
+                        validate_day_time_decimal_scale(field.data_type())?;
+                        decimal128_fits_i64(array)
+                    };
+                    if !can_narrow {
+                        return Ok(Self::exact(field, index, batches));
                     }
-                    data_type @ (DataType::Int8
-                    | DataType::Int16
-                    | DataType::Int32
-                    | DataType::Int64) => data_type,
-                    _ => continue,
-                };
-                match width {
-                    Self::PerBatch => *width = Self::Narrow(narrow_type.clone()),
-                    Self::Narrow(previous) if previous != narrow_type => {
-                        *previous = DataType::Int64
-                    }
-                    _ => {}
+                    &DataType::Int64
                 }
+                data_type @ (DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64) => data_type,
+                _ => continue,
+            };
+            match &mut width {
+                Self::PerBatch => width = Self::Narrow(narrow_type.clone()),
+                Self::Narrow(previous) if previous != narrow_type => *previous = DataType::Int64,
+                _ => {}
             }
         }
 
-        // Every coefficient already has the same scale; widen precision without rescaling.
-        for (index, width) in widths.iter_mut().enumerate() {
-            let Self::Exact(output) = width else { continue };
-            let DataType::Decimal128(mut precision, scale) = *output.data_type() else {
-                unreachable!("an exact collection field must be Decimal128");
-            };
-            for batch in batches {
-                let data_type = batch.schema_ref().field(index).data_type();
-                precision =
-                    precision.max(decimal_precision(data_type).expect("validated column width"));
-            }
-            let data_type = DataType::Decimal128(precision, scale);
-            if output.data_type() != &data_type {
-                *output = Arc::new(output.as_ref().clone().with_data_type(data_type));
-            }
+        // The large value may be in an integer batch when another batch is Decimal128.
+        let limit = fixed::MAX_EXACT_FLOAT64_INT;
+        if let Some(field) = nullable_decimal
+            && batches.iter().any(|batch| {
+                batch
+                    .column(index)
+                    .as_primitive_opt::<Int64Type>()
+                    .is_some_and(|array| {
+                        array
+                            .iter()
+                            .flatten()
+                            .any(|n| !(-limit..=limit).contains(&n))
+                    })
+            })
+        {
+            return Ok(Self::exact(field, index, batches));
         }
-        Ok(widths)
+        Ok(width)
+    }
+
+    fn exact(field: &FieldRef, index: usize, batches: &[RecordBatch]) -> Self {
+        let DataType::Decimal128(precision, scale) = *field.data_type() else {
+            unreachable!("an exact collection field must be Decimal128");
+        };
+        // Every coefficient already has the same scale; widen precision without rescaling.
+        let precision = batches.iter().fold(precision, |precision, batch| {
+            let data_type = batch.schema_ref().field(index).data_type();
+            precision.max(decimal_precision(data_type).expect("validated column width"))
+        });
+        let data_type = DataType::Decimal128(precision, scale);
+        if field.data_type() == &data_type {
+            Self::Exact(Arc::clone(field))
+        } else {
+            Self::Exact(Arc::new(field.as_ref().clone().with_data_type(data_type)))
+        }
     }
 }
 
@@ -140,11 +174,11 @@ fn width_logical_type(field: &Field) -> Option<&str> {
 }
 
 fn compatible_widths(expected: &Field, field: &Field) -> bool {
-    // A shared exact field can replace either input, so metadata and coefficient scales must agree.
+    // A shared exact field can replace either representation when the coefficients mean the same thing.
     let Some(logical) = width_logical_type(expected).or_else(|| width_logical_type(field)) else {
         return true;
     };
-    if expected.metadata() != field.metadata() {
+    if expected.metadata().get("precision") != field.metadata().get("precision") {
         return false;
     }
     let Some(scale) = coefficient_scale(expected, logical) else {

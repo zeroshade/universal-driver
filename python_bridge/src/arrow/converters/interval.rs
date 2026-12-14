@@ -10,7 +10,9 @@ use super::Column;
 use super::decode::PyMaterializer;
 use super::numpy::NumpyProvider;
 use crate::arrow::converters::util::{IntColumn, py_none};
-use crate::arrow::fixed_i64::{decimal128_fits_i64, is_simple_day_time_precision};
+use crate::arrow::fixed_i64::{
+    decimal128_fits_i64, is_simple_day_time_precision, validate_day_time_decimal_scale,
+};
 use crate::arrow::plan::SnowflakeFieldType;
 
 // YEAR-MONTH is a signed interval str and DAY-TIME is datetime.timedelta
@@ -181,12 +183,12 @@ pub(super) fn day_time_from_column(
     use_numpy: bool,
     allow_decimal_narrowing: bool,
 ) -> PyResult<Column> {
+    validate_day_time_decimal_scale(array.data_type())?;
     let values = IntColumn::from_fixed(array, field_type)?;
     if use_numpy {
         // Only simple intervals used Int64 on the wire whenever their nanoseconds fit.
         if let IntColumn::Decimal128(array) = &values
             && !(allow_decimal_narrowing
-                && array.scale() == 0
                 && is_simple_day_time_precision(precision)
                 && decimal128_fits_i64(array))
         {
@@ -228,6 +230,14 @@ mod tests {
         SnowflakeFieldType::IntervalDayTime {
             precision: Some(precision),
         }
+    }
+
+    fn decimal_nanos(nanos: i128) -> ArrayRef {
+        Arc::new(
+            Decimal128Array::from(vec![nanos])
+                .with_precision_and_scale(38, 0)
+                .unwrap(),
+        )
     }
 
     #[test]
@@ -469,7 +479,7 @@ mod tests {
         Python::initialize();
         let ctx = ConversionContext::new(&Schema::empty()).unwrap();
         let nanos = i64::MAX as i128 + 1_000;
-        let array: ArrayRef = Arc::new(Decimal128Array::from(vec![Some(nanos)]));
+        let array = decimal_nanos(nanos);
         let column = ctx.converter_from_column(&array, &day_time(146)).unwrap();
 
         Python::attach(|py| {
@@ -499,7 +509,7 @@ mod tests {
         // 200 million days is inside datetime.timedelta's range, but counting
         // it in microseconds overflows i64.
         let nanos = 200_000_000i128 * 86_400 * 1_000_000_000;
-        let array: ArrayRef = Arc::new(Decimal128Array::from(vec![Some(nanos)]));
+        let array = decimal_nanos(nanos);
         let column = ctx.converter_from_column(&array, &day_time(146)).unwrap();
 
         Python::attach(|py| {
@@ -512,7 +522,7 @@ mod tests {
         Python::initialize();
         let ctx = ConversionContext::new(&Schema::empty()).unwrap();
         let nanos = 1_000_000_000i128 * 86_400 * 1_000_000_000;
-        let array: ArrayRef = Arc::new(Decimal128Array::from(vec![Some(nanos)]));
+        let array = decimal_nanos(nanos);
         let column = ctx.converter_from_column(&array, &day_time(146)).unwrap();
 
         Python::attach(|py| {
@@ -529,7 +539,7 @@ mod tests {
         Python::initialize();
         let context = ConversionContext::with_numpy(&Schema::empty()).unwrap();
         let nanos = (i64::MAX as i128 + 1) * 1_000_000;
-        let array: ArrayRef = Arc::new(Decimal128Array::from(vec![Some(nanos)]));
+        let array = decimal_nanos(nanos);
         let column = context
             .converter_from_column(&array, &day_time(146))
             .unwrap();

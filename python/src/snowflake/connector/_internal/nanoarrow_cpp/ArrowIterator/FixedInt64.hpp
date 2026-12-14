@@ -43,14 +43,33 @@ inline bool isSimpleDayTimePrecision(ArrowStringView precision) {
   return true;
 }
 
-inline bool decimal128FitsInt64(ArrowArrayView* array) {
+// Pandas converts nullable int64 to float64, which cannot represent every integer above 2^53.
+struct NullableInt64Precision {
+  bool sawNull = false;
+  bool sawLargeValue = false;
+};
+
+inline bool decimal128CanNarrowToInt64(ArrowArrayView* array,
+                                      NullableInt64Precision* pandas = nullptr) {
+  constexpr int64_t maxExactFloat64Int = int64_t{1} << 53;
   ArrowDecimal value;
   ArrowDecimalInit(&value, 128, 0, 0);
   for (int64_t row = 0; row < array->length; ++row) {
-    if (ArrowArrayViewIsNull(array, row)) continue;
+    if (ArrowArrayViewIsNull(array, row)) {
+      if (pandas) {
+        if (pandas->sawLargeValue) return false;
+        pandas->sawNull = true;
+      }
+      continue;
+    }
     ArrowArrayViewGetDecimalUnsafe(array, row, &value);
-    const uint64_t signExtension = ArrowDecimalGetIntUnsafe(&value) < 0 ? UINT64_MAX : 0;
+    const int64_t coefficient = ArrowDecimalGetIntUnsafe(&value);
+    const uint64_t signExtension = coefficient < 0 ? UINT64_MAX : 0;
     if (value.words[value.high_word_index] != signExtension) return false;
+    if (pandas && (coefficient < -maxExactFloat64Int || coefficient > maxExactFloat64Int)) {
+      if (pandas->sawNull) return false;
+      pandas->sawLargeValue = true;
+    }
   }
   return true;
 }

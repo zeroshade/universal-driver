@@ -1148,10 +1148,15 @@ fn convert_batch_fixed_scale_0_passthrough() {
 
 #[test]
 fn convert_batch_in_range_decimal128_fixed_matches_int64() {
-    let ints = vec![Some(i64::MIN), None, Some(12345), Some(i64::MAX)];
     for (precision, scale, scale_metadata) in [(38, 0, "0"), (20, 5, "5"), (38, 5, "5")] {
+        let (min, max) = if scale == 0 {
+            (-(1 << 53), 1 << 53)
+        } else {
+            (i64::MIN, i64::MAX)
+        };
+        let ints = vec![Some(min), None, Some(12345), Some(max)];
         let decimal = Decimal128Array::new(
-            vec![i128::from(i64::MIN), 1 << 80, 12345, i128::from(i64::MAX)].into(),
+            vec![i128::from(min), 1 << 80, 12345, i128::from(max)].into(),
             Some(NullBuffer::from(vec![true, false, true, true])),
         )
         .with_precision_and_scale(precision, scale)

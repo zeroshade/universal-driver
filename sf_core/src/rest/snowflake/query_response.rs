@@ -684,6 +684,17 @@ impl Data {
                     tracing::error!("JSON result has rows but no rowtype or no inline rowset");
                     RowsetData::Incomplete
                 }
+                // The response says it carries rows and has nowhere they could
+                // be. `returned` counts this payload; `total` can be an
+                // uncapped count and is not evidence.
+                (rowset, _, chunk_download_data)
+                    if self.returned.is_some_and(|rows| rows > 0)
+                        && rowset.as_ref().is_none_or(Vec::is_empty)
+                        && chunk_download_data.as_ref().is_none_or(Vec::is_empty) =>
+                {
+                    tracing::error!("JSON result reports returned rows but carries none");
+                    RowsetData::Incomplete
+                }
                 (Some(rowset), Some(rowtype), Some(chunk_download_data)) => {
                     RowsetData::JsonMultiChunk {
                         rowset,
@@ -1639,6 +1650,28 @@ mod tests {
                 assert!(matches!(data, RowsetData::Incomplete), "{json}");
             }
         }
+        // Rows reported with nowhere to be, whatever the rowtype says.
+        for payload in [
+            r#""returned": 2, "rowtype": [{"name": "C", "type": "text", "nullable": true}]"#,
+            r#""returned": 2, "rowtype": [{"name": "C", "type": "text", "nullable": true}], "rowset": []"#,
+        ] {
+            let json = format!(
+                r#"{{"data": {{"queryResultFormat": "json", {payload}}}, "success": true}}"#
+            );
+            let response: Response = serde_json::from_str(&json).unwrap();
+            assert!(
+                matches!(response.data.into_rowset_data(), RowsetData::Incomplete),
+                "{payload}",
+            );
+        }
+        // A zero or uncapped total alone is not evidence of missing rows.
+        let json = r#"{"data": {"queryResultFormat": "json", "returned": 0, "total": 5,
+            "rowtype": [{"name": "C", "type": "text", "nullable": true}], "rowset": []}, "success": true}"#;
+        let response: Response = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            response.data.into_rowset_data(),
+            RowsetData::JsonRowset { .. }
+        ));
         // Nothing to decode, so nothing is lost.
         let json = r#"{"data": {"queryResultFormat": "json", "rowset": []}, "success": true}"#;
         let response: Response = serde_json::from_str(json).unwrap();

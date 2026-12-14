@@ -365,8 +365,10 @@ mod tests {
         let column = Decimal128Array::from(vec![coefficient])
             .with_precision_and_scale(38, scale)
             .unwrap();
-        let field = Field::new("number", column.data_type().clone(), true)
-            .with_metadata(metadata("FIXED", &[("scale", &scale.to_string())]));
+        let field = Field::new("number", column.data_type().clone(), true).with_metadata(metadata(
+            "FIXED",
+            &[("scale", &scale.to_string()), ("precision", "38")],
+        ));
         RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![Arc::new(column)]).unwrap()
     }
 
@@ -446,12 +448,19 @@ mod tests {
     #[test]
     fn collection_unifies_native_integer_and_decimal_batches_in_either_order() {
         let wide_value = i128::from(i64::MAX) + 1;
-        let fixed = metadata("FIXED", &[("precision", "38"), ("scale", "2")]);
         let interval = metadata("INTERVAL_DAY_TIME", &[("precision", "146"), ("scale", "9")]);
         let unscaled = metadata("FIXED", &[("precision", "38"), ("scale", "0")]);
-        let make_batch = |number: ArrayRef, nanos: ArrayRef, small: ArrayRef| {
+        let make_batch = |number: ArrayRef, nanos: ArrayRef, small: ArrayRef, byte_length: &str| {
+            let fixed = metadata(
+                "FIXED",
+                &[
+                    ("precision", "38"),
+                    ("scale", "2"),
+                    ("byteLength", byte_length),
+                ],
+            );
             let schema = Schema::new(vec![
-                Field::new("number", number.data_type().clone(), true).with_metadata(fixed.clone()),
+                Field::new("number", number.data_type().clone(), true).with_metadata(fixed),
                 Field::new("interval", nanos.data_type().clone(), true)
                     .with_metadata(interval.clone()),
                 Field::new("small", small.data_type().clone(), true)
@@ -463,6 +472,7 @@ mod tests {
             Arc::new(Int16Array::from(vec![Some(-12345), None])),
             Arc::new(Int64Array::from(vec![Some(-1234), None])),
             Arc::new(Int32Array::from(vec![Some(1), None])),
+            "2",
         );
         let decimal = make_batch(
             Arc::new(
@@ -480,11 +490,13 @@ mod tests {
                     .with_precision_and_scale(38, 0)
                     .unwrap(),
             ),
+            "16",
         );
         let initial = make_batch(
             Arc::new(Int64Array::from(Vec::<i64>::new())),
             Arc::new(Int64Array::from(Vec::<i64>::new())),
             Arc::new(Int64Array::from(Vec::<i64>::new())),
+            "8",
         );
         for wide_first in [false, true] {
             let mut batches = [integer.clone(), decimal.clone()];
@@ -563,7 +575,7 @@ mod tests {
                 .clone()
                 .with_metadata(metadata("TIME", &[("scale", "2")])),
             field.clone().with_nullable(false),
-            field.with_metadata(metadata("FIXED", &[("scale", "2"), ("nullable", "false")])),
+            field.with_metadata(metadata("FIXED", &[("scale", "2"), ("precision", "37")])),
         ] {
             let unrelated = RecordBatch::try_new(
                 Arc::new(Schema::new(vec![field])),

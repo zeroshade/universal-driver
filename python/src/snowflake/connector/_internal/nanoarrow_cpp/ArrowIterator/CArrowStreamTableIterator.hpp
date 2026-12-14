@@ -6,6 +6,7 @@
 
 #include "ArrowTableConverter.hpp"
 #include "CArrowIterator.hpp"
+#include "FixedInt64.hpp"
 #include "Python/Common.hpp"
 #include "logging.hpp"
 #include "nanoarrow.h"
@@ -153,7 +154,12 @@ class CArrowStreamTableIterator {
   enum class CollectionState { Pending, Prepared, Failed };
   CollectionState m_collectionState = CollectionState::Pending;
   using DecimalWidth = ArrowTableConverter::DecimalWidth;
-  std::vector<DecimalWidth> m_decimalWidths;
+  struct DecimalNarrowing {
+    DecimalWidth width = DecimalWidth::CheckBatch;
+    bool checkPandasPrecision = false;
+    NullableInt64Precision pandasPrecision;
+  };
+  std::vector<DecimalNarrowing> m_decimalNarrowing;
   std::vector<nanoarrow::UniqueArray> m_bufferedBatches;
   std::size_t m_nextBufferedBatch = 0;
 

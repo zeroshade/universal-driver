@@ -9,6 +9,7 @@ use crate::arrow::converters::TimezoneProvider;
 use crate::arrow::error::{
     ColumnConvertSnafu, InvalidScaleSnafu, PlanError, UnsupportedSnowflakeTypeSnafu,
 };
+use crate::arrow::fixed_i64::validate_day_time_decimal_scale;
 use crate::arrow::plan::reject_nested_arrow_type;
 
 use self::collection::DecimalWidth;
@@ -117,7 +118,8 @@ impl TableConverter {
                 }
                 Ok(time::data_type(scale))
             }
-            Some("INTERVAL_DAY_TIME") if interval::needs_conversion(field) => {
+            Some("INTERVAL_DAY_TIME") => {
+                validate_day_time_decimal_scale(field.data_type())?;
                 Ok(DataType::Duration(TimeUnit::Nanosecond))
             }
             Some("TIMESTAMP_NTZ") => timestamp::schema_type(
@@ -222,8 +224,8 @@ fn field_needs_conversion(field: &Field, width: Option<&DecimalWidth>) -> Result
                         DataType::Int8 | DataType::Int16 | DataType::Int32
                     ))
         })),
-        Some("INTERVAL_DAY_TIME") => Ok(interval::needs_conversion(field)),
-        Some("TIME")
+        Some("INTERVAL_DAY_TIME")
+        | Some("TIME")
         | Some("TIMESTAMP_NTZ")
         | Some("TIMESTAMP_LTZ")
         | Some("TIMESTAMP_TZ")

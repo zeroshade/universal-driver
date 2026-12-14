@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import ctypes
+import io
 import locale
+import logging
+import re
 import subprocess
 import sys
 
@@ -59,10 +62,12 @@ def _export_batches(*batches: pa.RecordBatch) -> ArrowArrayStream:
     return stream
 
 
-def _export_stream_with_late_error(batch: pa.RecordBatch) -> ArrowArrayStream:
+def _export_stream_with_late_error(
+    batch: pa.RecordBatch, message: str = "second Arrow batch read failed"
+) -> ArrowArrayStream:
     def batches():
         yield batch
-        raise OSError("second Arrow batch read failed")
+        raise OSError(message)
 
     stream = ArrowArrayStream()
     pa.RecordBatchReader.from_batches(batch.schema, batches())._export_to_c(ctypes.addressof(stream))
@@ -127,19 +132,70 @@ def _check_cython_rows_after_empty_batches():
     assert list(ArrowStreamIterator(ctypes.addressof(stream), ArrowConverterContext())) == [(1,)]
 
 
-def test_cython_rows_skip_long_runs_of_empty_batches():
-    # A native stack overflow must not crash the rest of the suite.
+def _run_cython_check_in_child(check, *args):
+    # Native crashes in these paths must not take down the rest of the test suite.
+    name = check.__name__
     subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from tests.unit.test_arrow_fixed import _check_cython_rows_after_empty_batches; "
-            "_check_cython_rows_after_empty_batches()",
-        ],
+        [sys.executable, "-c", f"from tests.unit.test_arrow_fixed import {name}; {name}(*{args!r})"],
         cwd=Path(__file__).resolve().parents[2],
         check=True,
         timeout=30,
     )
+
+
+def test_cython_rows_skip_long_runs_of_empty_batches():
+    _run_cython_check_in_child(_check_cython_rows_after_empty_batches)
+
+
+def _check_cython_stream_error_with_percent_signs(table):
+    message = "second Arrow batch read failed: %s %n %d"
+    stream = _export_stream_with_late_error(_fixed_batch([1], 0, decimal=False), message)
+    iterator_type = ArrowStreamTableIterator if table else ArrowStreamIterator
+    iterator = iterator_type(ctypes.addressof(stream), ArrowConverterContext())
+    logger = logging.getLogger(f"snowflake.connector.C{iterator_type.__name__}")
+    with io.StringIO() as output:
+        handler = logging.StreamHandler(output)
+        logger.addHandler(handler)
+        try:
+            next(iterator)
+            with pytest.raises(InterfaceError, match=re.escape(message)):
+                next(iterator)
+            assert message in output.getvalue()
+        finally:
+            logger.removeHandler(handler)
+            del iterator
+
+
+@pytest.mark.parametrize("table", [False, True], ids=["rows", "table"])
+def test_cython_stream_error_preserves_percent_signs(table):
+    _run_cython_check_in_child(_check_cython_stream_error_with_percent_signs, table)
+
+
+def _check_cython_row_converter_initialization():
+    batch = _fixed_batch([1234], 2, decimal=True)
+    field = batch.schema.field(0)
+    for precision in [{}, {"precision": "malformed"}]:
+        schema = pa.schema([field.with_metadata({"logicalType": "FIXED", "scale": "2", **precision})])
+        fixed = pa.RecordBatch.from_arrays(batch.columns, schema=schema)
+        assert _rows(False, fixed) == [(Decimal("12.34"),)]
+
+    cases = [
+        ({"logicalType": "INTERVAL_YEAR_MONTH", "scale": "999999999999999999999"}, "invalid scale metadata"),
+        ({"logicalType": "UNKNOWN"}, "Failed to convert"),
+    ]
+    for metadata, match in cases:
+        schema = pa.schema([pa.field("n", pa.int64(), metadata=metadata)])
+        invalid = pa.record_batch([pa.array([1], type=pa.int64())], schema=schema)
+        for fetch in [next, lambda it: it.fetch_many(1), lambda it: it.fetch_all()]:
+            stream = _export_batches(invalid)
+            iterator = ArrowStreamIterator(ctypes.addressof(stream), ArrowConverterContext())
+            with pytest.raises(InterfaceError, match=match):
+                fetch(iterator)
+            del iterator
+
+
+def test_cython_row_converter_initialization_reports_metadata_errors():
+    _run_cython_check_in_child(_check_cython_row_converter_initialization)
 
 
 @pytest.mark.parametrize("decimal", [False, True], ids=["int64", "decimal128"])
@@ -191,7 +247,11 @@ def test_cython_fixed_scaled_doubles_round_once_irrespective_of_locale(decimal_c
 
 @pytest.mark.parametrize("scale", [0, 5])
 @pytest.mark.parametrize("number_to_decimal", [False, True])
-@pytest.mark.parametrize("values", [[INT64_MIN, None, 123450, INT64_MAX], [None, None], []], ids=["range", "null", "empty"])
+@pytest.mark.parametrize(
+    "values",
+    [[INT64_MIN, 123450, INT64_MAX], [-(2**53), None, 2**53], [None, None], []],
+    ids=["range", "nullable-exact", "null", "empty"],
+)
 def test_cython_fixed_in_range_table_matches_int64(scale, number_to_decimal, values):
     integer = _export_batches(_fixed_batch(values, scale, decimal=False))
     decimal = _export_batches(_fixed_batch([INT64_MAX + 1, *values], scale, decimal=True).slice(1))
@@ -311,36 +371,45 @@ def test_per_batch_simple_interval_preserves_wide_nanoseconds(use_core_arrow):
     assert wide_batch.equals(wide, check_metadata=True)
 
 
-def test_scaled_simple_interval_is_not_narrowed(use_core_arrow):
-    np = pytest.importorskip("numpy")
-    batch = _interval_batch([1230], SIMPLE_INTERVAL_PRECISION, decimal=True, physical_scale=1)
+@pytest.mark.parametrize("path", ["rows", "numpy", "table", "collection", "empty-schema"])
+def test_scaled_simple_interval_is_rejected(use_core_arrow, path):
+    # 1,000,000.0 ns is 1 ms; interpreting its coefficient as nanoseconds gives 10 ms.
+    batch = _interval_batch([10_000_000], SIMPLE_INTERVAL_PRECISION, decimal=True, physical_scale=1)
+    stream = _export_batches(batch.slice(0, 0) if path == "empty-schema" else batch)
     context = ArrowConverterContext()
+    with pytest.raises(InterfaceError, match="INTERVAL_DAY_TIME Decimal128 requires a physical scale of 0, got 1"):
+        if path in {"rows", "numpy"}:
+            next(
+                create_row_iterator(
+                    ctypes.addressof(stream),
+                    context=context,
+                    use_numpy=path == "numpy",
+                    use_core_arrow=use_core_arrow,
+                )
+            )
+        else:
+            iterator = create_table_iterator(ctypes.addressof(stream), context=context, use_core_arrow=use_core_arrow)
+            if path == "table":
+                next(iterator)
+            else:
+                collect_arrow_table(iterator, force_return_table=path == "empty-schema")
 
-    row_stream = _export_batches(batch)
-    ((value,),) = create_row_iterator(
-        ctypes.addressof(row_stream), context=context, use_numpy=True, use_core_arrow=use_core_arrow
-    )
-    assert value.dtype == np.dtype("timedelta64[ms]")
-    assert value == np.timedelta64(0, "ms")
 
-    table_stream = _export_batches(batch)
-    (converted,) = create_table_iterator(ctypes.addressof(table_stream), context=context, use_core_arrow=use_core_arrow)
-    assert converted.equals(batch, check_metadata=True)
-    collection_stream = _export_batches(batch)
-    table = collect_arrow_table(
-        create_table_iterator(ctypes.addressof(collection_stream), context=context, use_core_arrow=use_core_arrow)
-    )
-    assert table.equals(pa.Table.from_batches([batch]), check_metadata=True)
-
-
-def test_collect_nested_fixed_keeps_decimal_children(use_core_arrow):
+@pytest.mark.parametrize("logical_type", ["FIXED", "INTERVAL_DAY_TIME"])
+def test_collect_nested_decimal_children_preserves_legacy_types(use_core_arrow, logical_type):
     scalar = _fixed_batch([1], 0, decimal=True, precision=38)
-    nested_type = pa.list_(scalar.schema.field(0).with_name("item"))
+    if logical_type == "INTERVAL_DAY_TIME":
+        child = _interval_batch([1], SIMPLE_INTERVAL_PRECISION, decimal=True)
+        wide = WIDE_INTERVAL_NS
+    else:
+        child = scalar
+        wide = INT64_MAX + 1
+    nested_type = pa.list_(child.schema.field(0).with_name("item"))
     # Native tables only accept structured arrays as pass-through fields without a logical type.
     metadata = None if use_core_arrow else {"logicalType": "ARRAY"}
     nested_field = pa.field("nested", nested_type, metadata=metadata)
     schema = pa.schema([scalar.schema.field(0), nested_field])
-    values = [[Decimal(1), None], [Decimal(INT64_MAX + 1)]]
+    values = [[Decimal(1), None], [Decimal(wide)]]
     batches = [
         pa.record_batch([scalar.column(0), pa.array([value], type=nested_type)], schema=schema) for value in values
     ]
@@ -351,8 +420,13 @@ def test_collect_nested_fixed_keeps_decimal_children(use_core_arrow):
     )
 
     assert table.column(0).type == pa.int64()
-    assert table.schema.field("nested").equals(nested_field, check_metadata=True)
-    assert table.column("nested").to_pylist() == values
+    if logical_type == "INTERVAL_DAY_TIME" and not use_core_arrow:
+        expected = pa.ListArray.from_arrays([0, 2, 3], pa.array([1, None, wide - 2**64], type=pa.duration("ns")))
+        assert table.schema.field("nested").equals(nested_field.with_type(expected.type), check_metadata=True)
+        assert table.column("nested").combine_chunks().equals(expected)
+    else:
+        assert table.schema.field("nested").equals(nested_field, check_metadata=True)
+        assert table.column("nested").to_pylist() == values
 
 
 @pytest.mark.parametrize("logical_type", ["FIXED", "INTERVAL_DAY_TIME"])
@@ -377,6 +451,23 @@ def test_nested_decimal_map_values_keep_row_types_with_numpy(use_core_arrow, log
 
     assert type(row["a"]) is type(expected)
     assert row["a"] == expected
+
+
+@pytest.mark.parametrize("value", [2**53 + 1, -(2**53 + 1)], ids=["positive", "negative"])
+@pytest.mark.parametrize("path", ["batch", "collection", "value-before-null", "null-before-value"])
+def test_nullable_unscaled_fixed_is_exact_in_pandas(use_core_arrow, value, path):
+    pytest.importorskip("pandas")
+    values = [None, value] if path == "null-before-value" else [value, None]
+    partials = [values[:1], values[1:]] if path in {"value-before-null", "null-before-value"} else [values]
+    batches = [_fixed_batch(part, 0, decimal=True) for part in partials]
+    stream = _export_batches(*batches)
+    iterator = create_table_iterator(
+        ctypes.addressof(stream), context=ArrowConverterContext(), use_core_arrow=use_core_arrow
+    )
+
+    converted = next(iterator) if path == "batch" else collect_arrow_table(iterator)
+    assert converted.schema.field(0).type == pa.decimal128(20, 0)
+    assert converted.to_pandas()["n"].tolist() == [None if n is None else Decimal(n) for n in values]
 
 
 @pytest.mark.parametrize("wide_first", [False, True], ids=["narrow-first", "wide-first"])

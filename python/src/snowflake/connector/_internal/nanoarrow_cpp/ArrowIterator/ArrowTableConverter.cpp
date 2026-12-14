@@ -84,9 +84,13 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
       }
       if (isDecimal) {
         scale = columnSchemaView.decimal_scale;
-        if (!decimal128ScaleMatches(scaleString, scale) ||
-            (decimalWidth == DecimalWidth::CheckBatch && !decimal128FitsInt64(columnArray))) {
-          break;
+        if (!decimal128ScaleMatches(scaleString, scale)) break;
+        if (decimalWidth == DecimalWidth::CheckBatch) {
+          NullableInt64Precision pandas;
+          if (!decimal128CanNarrowToInt64(
+                  columnArray, scale == 0 && columnArray->null_count != 0 ? &pandas : nullptr)) {
+            break;
+          }
         }
       } else if (metadata != nullptr) {
         scale = std::stoi(
@@ -210,8 +214,16 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
 
     case SnowflakeType::Type::INTERVAL_DAY_TIME: {
       if (columnSchemaView.type == NANOARROW_TYPE_DECIMAL128) {
-        if (columnSchemaView.decimal_scale != 0) break;
-        if (decimalWidth != DecimalWidth::FitsInt64) {
+        if (columnSchemaView.decimal_scale != 0) {
+          py::setPyError(
+              PyExc_Exception,
+              Logger::formatString(
+                  "INTERVAL_DAY_TIME Decimal128 requires a physical scale of 0, got %d",
+                  columnSchemaView.decimal_scale).c_str());
+          return;
+        }
+        // Nested intervals retain the legacy duration schema, independent of batch contents.
+        if (decimalWidth == DecimalWidth::CheckBatch) {
           ArrowStringView precision{};
           returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("precision"),
                                              &precision);
@@ -219,7 +231,7 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
                             "[Snowflake Exception] error getting 'precision', "
                             "error code: %d",
                             returnCode);
-          if (isSimpleDayTimePrecision(precision) && !decimal128FitsInt64(columnArray)) {
+          if (isSimpleDayTimePrecision(precision) && !decimal128CanNarrowToInt64(columnArray)) {
             break;
           }
         }

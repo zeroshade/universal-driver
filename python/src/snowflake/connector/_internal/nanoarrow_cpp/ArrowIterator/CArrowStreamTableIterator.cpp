@@ -5,7 +5,6 @@
 #include <string>
 #include <utility>
 
-#include "FixedInt64.hpp"
 #include "Python/Common.hpp"
 #include "SnowflakeType.hpp"
 
@@ -58,7 +57,7 @@ std::unique_ptr<CArrowStreamTableIterator> CArrowStreamTableIterator::from_strea
     const char* msg = stream->get_last_error(stream);
     std::string err = Logger::formatString(
         "[Snowflake Exception] error getting schema: %s, error code: %d", msg ? msg : "unknown", rc);
-    logger->error(__FILE__, __func__, __LINE__, err.c_str());
+    logger->error(__FILE__, __func__, __LINE__, "%s", err.c_str());
     PyErr_SetString(PyExc_Exception, err.c_str());
     return nullptr;
   }
@@ -99,7 +98,7 @@ uintptr_t CArrowStreamTableIterator::getConvertedSchemaPtr() {
   if (rc != NANOARROW_OK) {
     std::string err = Logger::formatString(
         "[Snowflake Exception] error deep-copying stream schema, error code: %d", rc);
-    logger->error(__FILE__, __func__, __LINE__, err.c_str());
+    logger->error(__FILE__, __func__, __LINE__, "%s", err.c_str());
     PyErr_SetString(PyExc_RuntimeError, err.c_str());
     return 0;
   }
@@ -112,7 +111,7 @@ uintptr_t CArrowStreamTableIterator::getConvertedSchemaPtr() {
     std::string err = Logger::formatString(
         "[Snowflake Exception] error initializing empty array for schema conversion: %s, error code: %d",
         ArrowErrorMessage(&error), rc);
-    logger->error(__FILE__, __func__, __LINE__, err.c_str());
+    logger->error(__FILE__, __func__, __LINE__, "%s", err.c_str());
     PyErr_SetString(PyExc_RuntimeError, err.c_str());
     return 0;
   }
@@ -121,7 +120,7 @@ uintptr_t CArrowStreamTableIterator::getConvertedSchemaPtr() {
     std::string err = Logger::formatString(
         "[Snowflake Exception] error finishing empty array: %s, error code: %d",
         ArrowErrorMessage(&error), rc);
-    logger->error(__FILE__, __func__, __LINE__, err.c_str());
+    logger->error(__FILE__, __func__, __LINE__, "%s", err.c_str());
     PyErr_SetString(PyExc_RuntimeError, err.c_str());
     return 0;
   }
@@ -132,7 +131,7 @@ uintptr_t CArrowStreamTableIterator::getConvertedSchemaPtr() {
     std::string err = Logger::formatString(
         "[Snowflake Exception] error initializing empty array view: %s, error code: %d",
         ArrowErrorMessage(&error), rc);
-    logger->error(__FILE__, __func__, __LINE__, err.c_str());
+    logger->error(__FILE__, __func__, __LINE__, "%s", err.c_str());
     PyErr_SetString(PyExc_RuntimeError, err.c_str());
     return 0;
   }
@@ -141,7 +140,7 @@ uintptr_t CArrowStreamTableIterator::getConvertedSchemaPtr() {
     std::string err = Logger::formatString(
         "[Snowflake Exception] error setting empty array view: %s, error code: %d",
         ArrowErrorMessage(&error), rc);
-    logger->error(__FILE__, __func__, __LINE__, err.c_str());
+    logger->error(__FILE__, __func__, __LINE__, "%s", err.c_str());
     PyErr_SetString(PyExc_RuntimeError, err.c_str());
     return 0;
   }
@@ -178,7 +177,7 @@ bool CArrowStreamTableIterator::readNextBatch() {
       const char* msg = stream->get_last_error(stream);
       std::string err = Logger::formatString(
           "[Snowflake Exception] error getting next batch: %s, error code: %d", msg ? msg : "unknown", returnCode);
-      logger->error(__FILE__, __func__, __LINE__, err.c_str());
+      logger->error(__FILE__, __func__, __LINE__, "%s", err.c_str());
       PyErr_SetString(PyExc_Exception, err.c_str());
       return false;
     }
@@ -210,7 +209,7 @@ bool CArrowStreamTableIterator::loadNextBatch() {
     std::string err = Logger::formatString(
         "[Snowflake Exception] error initializing ArrowArrayView: %s, error code: %d",
         ArrowErrorMessage(&error), returnCode);
-    logger->error(__FILE__, __func__, __LINE__, err.c_str());
+    logger->error(__FILE__, __func__, __LINE__, "%s", err.c_str());
     PyErr_SetString(PyExc_Exception, err.c_str());
     return false;
   }
@@ -220,7 +219,7 @@ bool CArrowStreamTableIterator::loadNextBatch() {
     std::string err = Logger::formatString(
         "[Snowflake Exception] error setting ArrowArrayView: %s, error code: %d",
         ArrowErrorMessage(&error), returnCode);
-    logger->error(__FILE__, __func__, __LINE__, err.c_str());
+    logger->error(__FILE__, __func__, __LINE__, "%s", err.c_str());
     PyErr_SetString(PyExc_Exception, err.c_str());
     return false;
   }
@@ -262,13 +261,13 @@ void CArrowStreamTableIterator::prepareCollection() {
         continue;
       }
 
-      if (m_decimalWidths.empty()) {
-        m_decimalWidths.resize(m_columnCount, DecimalWidth::CheckBatch);
-      }
-      m_decimalWidths[col] = DecimalWidth::FitsInt64;
+      if (m_decimalNarrowing.empty()) m_decimalNarrowing.resize(m_columnCount);
+      auto& decision = m_decimalNarrowing[col];
+      decision.width = DecimalWidth::FitsInt64;
+      decision.checkPandasPrecision = type == SnowflakeType::Type::FIXED && view.decimal_scale == 0;
     }
 
-    if (m_decimalWidths.empty()) return;
+    if (m_decimalNarrowing.empty()) return;
 
     // Float64 and duration conversions cannot be undone without losing decimal values.
     while (readNextBatch()) {
@@ -281,12 +280,16 @@ void CArrowStreamTableIterator::prepareCollection() {
       {
         Py_BEGIN_ALLOW_THREADS
         for (int64_t col = 0; col < m_columnCount; ++col) {
-          if (m_decimalWidths[col] != DecimalWidth::FitsInt64) continue;
+          auto& decision = m_decimalNarrowing[col];
+          if (decision.width != DecimalWidth::FitsInt64) continue;
           ArrowArrayView column;
           ArrowArrayViewInitFromType(&column, NANOARROW_TYPE_DECIMAL128);
           rc = ArrowArrayViewSetArray(&column, m_currentArray->children[col], &error);
           if (rc != NANOARROW_OK) break;
-          if (!decimal128FitsInt64(&column)) m_decimalWidths[col] = DecimalWidth::Preserve;
+          if (!decimal128CanNarrowToInt64(
+                  &column, decision.checkPandasPrecision ? &decision.pandasPrecision : nullptr)) {
+            decision.width = DecimalWidth::Preserve;
+          }
         }
         Py_END_ALLOW_THREADS
       }
@@ -327,7 +330,8 @@ void CArrowStreamTableIterator::convertBatch() {
     Py_BEGIN_ALLOW_THREADS
     runTranslatingCxxExceptions([this] {
       for (int64_t col = 0; col < m_columnCount; col++) {
-        const auto width = m_decimalWidths.empty() ? DecimalWidth::CheckBatch : m_decimalWidths[col];
+        const auto width =
+            m_decimalNarrowing.empty() ? DecimalWidth::CheckBatch : m_decimalNarrowing[col].width;
         if (width != DecimalWidth::Preserve) {
           m_converter->convertIfNeeded(m_exportSchema->children[col],
                                        m_currentArrayView->children[col], width);

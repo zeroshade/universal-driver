@@ -516,15 +516,24 @@ impl ColumnBuilder {
             | RowType::Map { .. }
             | RowType::File { .. }
             | RowType::IpAddress { .. } => ColumnBuilder::Text {
-                builder: arrow::array::StringBuilder::with_capacity(capacity, capacity * 8),
+                builder: arrow::array::StringBuilder::with_capacity(
+                    capacity,
+                    reserved_bytes(capacity, 8),
+                ),
             },
             RowType::Geography { representation, .. }
             | RowType::Geometry { representation, .. } => match representation {
                 crate::query_types::GeoRepresentation::Text => ColumnBuilder::Text {
-                    builder: arrow::array::StringBuilder::with_capacity(capacity, capacity * 8),
+                    builder: arrow::array::StringBuilder::with_capacity(
+                        capacity,
+                        reserved_bytes(capacity, 8),
+                    ),
                 },
                 crate::query_types::GeoRepresentation::Binary => ColumnBuilder::Binary {
-                    builder: arrow::array::BinaryBuilder::with_capacity(capacity, capacity * 16),
+                    builder: arrow::array::BinaryBuilder::with_capacity(
+                        capacity,
+                        reserved_bytes(capacity, 16),
+                    ),
                 },
             },
             RowType::Vector {
@@ -605,11 +614,17 @@ impl ColumnBuilder {
                 }
             }
             RowType::Binary { .. } => ColumnBuilder::Binary {
-                builder: arrow::array::BinaryBuilder::with_capacity(capacity, capacity * 16),
+                builder: arrow::array::BinaryBuilder::with_capacity(
+                    capacity,
+                    reserved_bytes(capacity, 16),
+                ),
             },
             RowType::Decfloat { .. } => ColumnBuilder::Decfloat {
                 exp_builder: arrow::array::PrimitiveBuilder::with_capacity(capacity),
-                mant_builder: arrow::array::BinaryBuilder::with_capacity(capacity, capacity * 8),
+                mant_builder: arrow::array::BinaryBuilder::with_capacity(
+                    capacity,
+                    reserved_bytes(capacity, 8),
+                ),
                 nulls: arrow::array::BooleanBufferBuilder::new(capacity),
             },
             RowType::IntervalYearMonth { .. } => ColumnBuilder::IntervalYearMonth {
@@ -797,6 +812,16 @@ impl ColumnBuilder {
                 let v: f64 = text.parse().map_err(|e: std::num::ParseFloatError| {
                     ArrowError::ExternalError(Box::new(e))
                 })?;
+                // A number written with digits that lands on infinity or zero
+                // was outside f64; `inf` and `NaN` spelled out are values.
+                let digits = text.trim_start_matches(['-', '+']);
+                if digits.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+                    let significand = digits.split(['e', 'E']).next().unwrap_or(digits);
+                    let written_nonzero = significand.bytes().any(|b| (b'1'..=b'9').contains(&b));
+                    if v.is_infinite() || (v == 0.0 && written_nonzero) {
+                        return Err(out_of_range("real value"));
+                    }
+                }
                 builder.append_value(v);
             }
             ColumnBuilder::Date { builder } => {
@@ -1360,6 +1385,14 @@ fn minimal_twos_complement(bytes: &[u8]) -> Vec<u8> {
     }
 
     bytes[start..].to_vec()
+}
+
+/// The value bytes a variable-width column reserves up front: a guess per row,
+/// capped because the row estimate comes from the body length and can ask for
+/// gigabytes before the first cell. The builder grows with what is decoded.
+fn reserved_bytes(capacity: usize, per_row: usize) -> usize {
+    const MAX_RESERVED_BYTES: usize = 16 << 20;
+    capacity.saturating_mul(per_row).min(MAX_RESERVED_BYTES)
 }
 
 /// Cap on the Decimal128 values a column reserves up front (16 MiB of them):
@@ -2737,6 +2770,37 @@ mod tests {
         assert!(col.value(2));
         assert!(!col.value(3));
         assert!(col.is_null(4));
+    }
+
+    #[test]
+    fn real_values_outside_f64_are_rejected() {
+        let parser = JsonChunkParser {
+            row_types: vec![RowType::real("r", true)],
+        };
+        for cell in ["1e400", "-1e400", "1e-400", "-0.1e-400"] {
+            assert_eq!(
+                parser
+                    .parse_chunk(format!(r#"["{cell}"]"#).into_bytes(), None)
+                    .unwrap_err()
+                    .to_string(),
+                "Invalid argument error: real value out of range",
+                "{cell}",
+            );
+        }
+        let batches = parse(
+            vec![RowType::real("r", true)],
+            br#"["inf"],["-inf"],["NaN"],["0"],["-0.0"],["0e400"],["5e-324"]"#,
+        );
+        let col = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(col.value(0), f64::INFINITY);
+        assert_eq!(col.value(1), f64::NEG_INFINITY);
+        assert!(col.value(2).is_nan());
+        assert_eq!(col.value(5), 0.0);
+        assert_eq!(col.value(6), 5e-324);
     }
 
     #[test]

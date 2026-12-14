@@ -1,5 +1,6 @@
 #include "ConverterUtil.hpp"
 
+#include <climits>
 #include <memory>
 #include <string>
 
@@ -25,6 +26,38 @@
 #include "nanoarrow.hpp"
 
 namespace sf {
+
+namespace {
+
+bool parseMetadataInteger(ArrowStringView text, int& value) {
+  if (text.size_bytes == 0) return false;
+  const bool negative = text.data[0] == '-';
+  int64_t i = negative || text.data[0] == '+' ? 1 : 0;
+  if (i == text.size_bytes) return false;
+
+  const int64_t limit = negative ? -static_cast<int64_t>(INT_MIN) : INT_MAX;
+  int64_t magnitude = 0;
+  for (; i < text.size_bytes; ++i) {
+    const int digit = text.data[i] - '0';
+    if (digit < 0 || digit > 9) return false;
+    magnitude = magnitude * 10 + digit;
+    if (magnitude > limit) return false;
+  }
+  value = static_cast<int>(negative ? -magnitude : magnitude);
+  return true;
+}
+
+bool readIntegerMetadata(const char* metadata, const char* key, int& value, bool optional = false) {
+  ArrowStringView text{};
+  if (ArrowMetadataGetValue(metadata, ArrowCharView(key), &text) == NANOARROW_OK &&
+      ((optional && text.data == nullptr) || parseMetadataInteger(text, value))) {
+    return true;
+  }
+  PyErr_Format(PyExc_Exception, "[Snowflake Exception] invalid %s metadata: expected an integer", key);
+  return false;
+}
+
+}  // namespace
 
 std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema,
                                                              ArrowArrayView* array,
@@ -55,35 +88,25 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
 
   switch (sfType) {
     case SnowflakeType::Type::FIXED: {
-      struct ArrowStringView scaleString = ArrowCharView(nullptr);
-      struct ArrowStringView precisionString = ArrowCharView(nullptr);
-      const bool isDecimal = schemaView.type == NANOARROW_TYPE_DECIMAL128;
+      ArrowType type = schemaView.type;
       int scale = 0;
-      int precision = 38;
-      if (metadata != nullptr) {
-        returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("scale"), &scaleString);
-        SF_CHECK_ARROW_RC_AND_RETURN(returnCode, nullptr,
-                                     "[Snowflake Exception] error getting 'scale' from "
-                                     "Arrow metadata, error code: %d",
-                                     returnCode);
-        if (isDecimal && !decimal128ScaleMatches(scaleString, schemaView.decimal_scale)) {
-          return std::make_shared<sf::DecimalFromDecimalConverter>(context, array,
-                                                                   schemaView.decimal_scale);
+      if (type == NANOARROW_TYPE_DECIMAL128) {
+        scale = schemaView.decimal_scale;
+        if (level == ColumnLevel::TopLevel) {
+          ArrowStringView scaleString{};
+          returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("scale"), &scaleString);
+          SF_CHECK_ARROW_RC_AND_RETURN(returnCode, nullptr,
+                                       "[Snowflake Exception] error getting 'scale' from "
+                                       "Arrow metadata, error code: %d",
+                                       returnCode);
+          if (decimal128ScaleMatches(scaleString, scale) && decimal128CanNarrowToInt64(array)) {
+            type = NANOARROW_TYPE_INT64;
+          }
         }
-        returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("precision"), &precisionString);
-        SF_CHECK_ARROW_RC_AND_RETURN(returnCode, nullptr,
-                                     "[Snowflake Exception] error getting 'precision' "
-                                     "from Arrow metadata, error code: %d",
-                                     returnCode);
-        scale = isDecimal ? schemaView.decimal_scale
-                          : std::stoi(std::string(scaleString.data, scaleString.size_bytes));
-        precision = std::stoi(std::string(precisionString.data, precisionString.size_bytes));
+      } else if (metadata != nullptr && !readIntegerMetadata(metadata, "scale", scale)) {
+        return nullptr;
       }
 
-      ArrowType type = schemaView.type;
-      if (isDecimal && level == ColumnLevel::TopLevel && decimal128FitsInt64(array)) {
-        type = NANOARROW_TYPE_INT64;
-      }
       switch (type) {
         case NANOARROW_TYPE_INT8:
         case NANOARROW_TYPE_INT16:
@@ -91,9 +114,9 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
         case NANOARROW_TYPE_INT64:
           if (scale > 0) {
             if (useNumpy) {
-              converter = std::make_shared<sf::NumpyDecimalConverter>(array, precision, scale, context);
+              converter = std::make_shared<sf::NumpyDecimalConverter>(array, scale, context);
             } else {
-              converter = std::make_shared<sf::DecimalFromIntConverter>(array, precision, scale);
+              converter = std::make_shared<sf::DecimalFromIntConverter>(array, scale);
             }
           } else {
             if (useNumpy) {
@@ -160,15 +183,7 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
 
     case SnowflakeType::Type::TIME: {
       int scale = 9;
-      if (metadata != nullptr) {
-        struct ArrowStringView scaleString = ArrowCharView(nullptr);
-        returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("scale"), &scaleString);
-        SF_CHECK_ARROW_RC_AND_RETURN(returnCode, nullptr,
-                                     "[Snowflake Exception] error getting 'scale' from "
-                                     "Arrow metadata, error code: %d",
-                                     returnCode);
-        scale = std::stoi(std::string(scaleString.data, scaleString.size_bytes));
-      }
+      if (metadata != nullptr && !readIntegerMetadata(metadata, "scale", scale)) return nullptr;
       switch (schemaView.type) {
         case NANOARROW_TYPE_INT32:
         case NANOARROW_TYPE_INT64: {
@@ -191,15 +206,7 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
 
     case SnowflakeType::Type::TIMESTAMP_NTZ: {
       int scale = 9;
-      if (metadata != nullptr) {
-        struct ArrowStringView scaleString = ArrowCharView(nullptr);
-        returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("scale"), &scaleString);
-        SF_CHECK_ARROW_RC_AND_RETURN(returnCode, nullptr,
-                                     "[Snowflake Exception] error getting 'scale' from "
-                                     "Arrow metadata, error code: %d",
-                                     returnCode);
-        scale = std::stoi(std::string(scaleString.data, scaleString.size_bytes));
-      }
+      if (metadata != nullptr && !readIntegerMetadata(metadata, "scale", scale)) return nullptr;
       switch (schemaView.type) {
         case NANOARROW_TYPE_INT64: {
           if (useNumpy) {
@@ -237,15 +244,7 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
 
     case SnowflakeType::Type::TIMESTAMP_LTZ: {
       int scale = 9;
-      if (metadata != nullptr) {
-        struct ArrowStringView scaleString = ArrowCharView(nullptr);
-        returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("scale"), &scaleString);
-        SF_CHECK_ARROW_RC_AND_RETURN(returnCode, nullptr,
-                                     "[Snowflake Exception] error getting 'scale' from "
-                                     "Arrow metadata, error code: %d",
-                                     returnCode);
-        scale = std::stoi(std::string(scaleString.data, scaleString.size_bytes));
-      }
+      if (metadata != nullptr && !readIntegerMetadata(metadata, "scale", scale)) return nullptr;
       switch (schemaView.type) {
         case NANOARROW_TYPE_INT64: {
           converter = std::make_shared<sf::OneFieldTimeStampLTZConverter>(array, scale, context);
@@ -272,29 +271,13 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
     }
 
     case SnowflakeType::Type::TIMESTAMP_TZ: {
-      struct ArrowStringView scaleString = ArrowCharView(nullptr);
-      struct ArrowStringView byteLengthString = ArrowCharView(nullptr);
       int scale = 9;
       int byteLength = 16;
-      if (metadata != nullptr) {
-        returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("scale"), &scaleString);
-        SF_CHECK_ARROW_RC_AND_RETURN(returnCode, nullptr,
-                                     "[Snowflake Exception] error getting 'scale' from "
-                                     "Arrow metadata, error code: %d",
-                                     returnCode);
-        returnCode =
-            ArrowMetadataGetValue(metadata, ArrowCharView("byteLength"), &byteLengthString);
-        SF_CHECK_ARROW_RC_AND_RETURN(returnCode, nullptr,
-                                     "[Snowflake Exception] error getting 'byteLength' "
-                                     "from Arrow metadata, error code: %d",
-                                     returnCode);
-        scale = std::stoi(std::string(scaleString.data, scaleString.size_bytes));
-
-        // Byte Length may be unset if TIMESTAMP_TZ is the child of a structured
-        // type. In this case rely on the default value.
-        if (byteLengthString.data != nullptr) {
-          byteLength = std::stoi(std::string(byteLengthString.data, byteLengthString.size_bytes));
-        }
+      if (metadata != nullptr &&
+          (!readIntegerMetadata(metadata, "scale", scale) ||
+           // The child of a structured type may omit byteLength.
+           !readIntegerMetadata(metadata, "byteLength", byteLength, true))) {
+        return nullptr;
       }
       switch (byteLength) {
         case 8: {
@@ -403,14 +386,7 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
 
     case SnowflakeType::Type::INTERVAL_YEAR_MONTH: {
       int scale = 0;
-      if (metadata != nullptr) {
-        ArrowStringView scaleString = ArrowCharView(nullptr);
-        returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("scale"), &scaleString);
-        SF_CHECK_ARROW_RC_AND_RETURN(
-          returnCode, nullptr,
-          "[Snowflake Exception] error getting 'scale' from Arrow metadata, error code: %d", returnCode);
-        scale = std::stoi(std::string(scaleString.data, scaleString.size_bytes));
-      }
+      if (metadata != nullptr && !readIntegerMetadata(metadata, "scale", scale)) return nullptr;
       converter = std::make_shared<sf::IntervalYearMonthConverter>(array, context, useNumpy, scale);
       break;
     }
@@ -421,7 +397,13 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
           converter = std::make_shared<sf::IntervalDayTimeConverterInt>(array, context, useNumpy);
           break;
         case NANOARROW_TYPE_DECIMAL128: {
-          if (level == ColumnLevel::TopLevel && schemaView.decimal_scale == 0) {
+          if (schemaView.decimal_scale != 0) {
+            PyErr_Format(PyExc_Exception,
+                         "INTERVAL_DAY_TIME Decimal128 requires a physical scale of 0, got %d",
+                         schemaView.decimal_scale);
+            return nullptr;
+          }
+          if (level == ColumnLevel::TopLevel) {
             ArrowStringView precision = ArrowCharView(nullptr);
             returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("precision"), &precision);
             SF_CHECK_ARROW_RC_AND_RETURN(
@@ -429,7 +411,7 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
                 "[Snowflake Exception] error getting 'precision' from Arrow metadata, error code: %d",
                 returnCode);
             // Simple intervals used the integer callbacks whenever the nanoseconds fit.
-            if (isSimpleDayTimePrecision(precision) && decimal128FitsInt64(array)) {
+            if (isSimpleDayTimePrecision(precision) && decimal128CanNarrowToInt64(array)) {
               converter = std::make_shared<sf::IntervalDayTimeConverterInt>(array, context, useNumpy);
               break;
             }
