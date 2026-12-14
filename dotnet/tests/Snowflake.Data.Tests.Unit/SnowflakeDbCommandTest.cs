@@ -10,6 +10,7 @@ using NSubstitute.Extensions;
 using Snowflake.Data.Client;
 using Snowflake.Data.Core;
 using Snowflake.Data.Core.DataConversion.ParameterConversion;
+using Snowflake.Data.Core.Dsn;
 using Snowflake.Data.Core.Errors;
 using Snowflake.Data.Core.Extensions;
 using Snowflake.Data.Interfaces;
@@ -55,6 +56,29 @@ public sealed class SnowflakeDbCommandTest : IDisposable
         _statement.Received(1).ExecuteNonQuery(
             new SnowflakeStatementCtx(Sql, "nightly-load", TimeSpan.FromSeconds(30), DescribeOnly: false, StubBindings),
             Arg.Is<Activity?>(activity => activity != null && activity.OperationName == TelemetryActivities.ExecuteNonQuery));
+    }
+
+    [SnowflakeFact(RetriesCount = RetriesCount.NoRetries)]
+    public void MultiStatementCountParameterReachesTheStatementContext()
+    {
+        using var command = new SnowflakeDbCommand(_statement, NullLogger<SnowflakeDbCommand>.Instance)
+        {
+            Connection = OpenConnection(),
+            CommandText = Sql,
+        };
+        SnowflakeStatementCtx? sent = null;
+        _statement.ExecuteNonQuery(Arg.Do<SnowflakeStatementCtx>(ctx => sent = ctx), Arg.Any<Activity?>()).Returns(1);
+        var parameter = command.CreateParameter();
+        parameter.ParameterName = "MULTI_STATEMENT_COUNT";
+        parameter.DbType = System.Data.DbType.Int16;
+        parameter.Value = (short)2;
+        command.Parameters.Add(parameter);
+
+        command.ExecuteNonQuery();
+
+        Assert.NotNull(sent);
+        Assert.Equal(2L, sent.Value.Bindings.MultiStatementCount);
+        Assert.True(sent.Value.Bindings.IsEmpty);
     }
 
     [SnowflakeTheory(RetriesCount = RetriesCount.NoRetries)]
@@ -303,7 +327,7 @@ public sealed class SnowflakeDbCommandTest : IDisposable
     [SnowflakeFact(RetriesCount = RetriesCount.NoRetries)]
     public void ConstructorWithAConnectionUsesIt()
     {
-        var connection = new SnowflakeDbConnection(Substitute.For<ICoreTransport>());
+        var connection = Connection(Substitute.For<ICoreTransport>());
 
         using var command = new SnowflakeDbCommand(connection);
 
@@ -314,7 +338,7 @@ public sealed class SnowflakeDbCommandTest : IDisposable
     [SnowflakeFact(RetriesCount = RetriesCount.NoRetries)]
     public void ConstructorWithAConnectionAndCommandTextUsesBoth()
     {
-        var connection = new SnowflakeDbConnection(Substitute.For<ICoreTransport>());
+        var connection = Connection(Substitute.For<ICoreTransport>());
 
         using var command = new SnowflakeDbCommand(connection, "SELECT 2");
 
@@ -375,7 +399,7 @@ public sealed class SnowflakeDbCommandTest : IDisposable
     {
         using var command = new SnowflakeDbCommand(_statement, NullLogger<SnowflakeDbCommand>.Instance)
         {
-            Connection = new SnowflakeDbConnection(Substitute.For<ICoreTransport>()),
+            Connection = Connection(Substitute.For<ICoreTransport>()),
             CommandText = Sql,
         };
 
@@ -558,8 +582,14 @@ public sealed class SnowflakeDbCommandTest : IDisposable
                 : [];
             return new TransportResponse(TransportResponse.CodeSuccess, new ArraySegment<byte>(response), null!);
         });
-        var connection = new SnowflakeDbConnection(transport);
+        var connection = Connection(transport);
         connection.Open();
         return connection;
     }
+
+    private static SnowflakeDbConnection Connection(ICoreTransport transport) =>
+        new(
+            new DatabaseDriverServiceClient(transport),
+            string.Empty,
+            new SnowflakeDbConnectionPool.PartitionRegistry(ConnectionPoolConfigParser.Instance));
 }

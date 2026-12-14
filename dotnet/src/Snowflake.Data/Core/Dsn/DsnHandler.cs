@@ -10,19 +10,17 @@ namespace Snowflake.Data.Core.Dsn;
 /// <remarks>The handler keeps no state between calls, so one instance is shared by every builder.</remarks>
 internal sealed class DsnHandler : IDsnHandler
 {
-    private readonly DsnParamsRegistry _dsnParamsRegistry;
-    private readonly DsnValidator _validator;
+    private readonly DsnValidator _validator = new();
     private readonly ILogger _logger;
 
-    internal DsnHandler() : this(DsnParamsRegistry.Instance, LoggerProvider.GetLogger<DsnHandler>())
+    internal DsnHandler() : this(LoggerProvider.GetLogger<DsnHandler>())
     {
     }
 
-    /// <summary>Creates a handler that applies, and validates with, the parameters of <paramref name="dsnParamsRegistry"/>.</summary>
-    internal DsnHandler(DsnParamsRegistry dsnParamsRegistry, ILogger logger)
+    /// <summary>Creates a handler that logs to <paramref name="logger"/>.</summary>
+    /// <remarks>The parameters applied are those of the table of each store the handler is given.</remarks>
+    internal DsnHandler(ILogger logger)
     {
-        _dsnParamsRegistry = dsnParamsRegistry;
-        _validator = new DsnValidator(dsnParamsRegistry);
         _logger = logger;
     }
 
@@ -30,7 +28,7 @@ internal sealed class DsnHandler : IDsnHandler
 
     public void ApplyHandlers(string key, IDsnParamStore store) => ApplyHandlers(key, null, store);
 
-    public void Load(string connectionString, IDsnParamStore store)
+    public bool Load(string connectionString, IDsnParamStore store)
     {
         var parsed = RawConnectionString.Parse(connectionString);
         var rawValues = RawConnectionString.Tokenize(connectionString, parsed, out var repeatedKeys);
@@ -43,22 +41,27 @@ internal sealed class DsnHandler : IDsnHandler
             rawValues.TryGetValue(pair.Key, out var rawValue);
             ApplyHandlers(pair.Key, rawValue, store);
         }
+
+        return RawConnectionString.Keys(connectionString)
+            .Any(key => !store.Registry.TryGet(key, out var param) || param.Forwarding == DsnParamForwarding.Forwarded);
     }
 
     public IReadOnlyDsnParamStore Resolve(IReadOnlyDsnParamStore store)
     {
-        var resolved = DsnParamStore.Copy(store, _dsnParamsRegistry).Freeze();
+        if (store is DsnParamStore { ResolvedBy: { } resolvedBy } && ReferenceEquals(resolvedBy, this))
+            return store;
+
+        var resolved = store.Copy().Freeze(this);
         var failures = _validator.RunValidators(resolved);
         return failures.Count == 0 ? resolved : throw failures[0];
     }
 
-    public MapField<string, ConfigSetting> ToCoreOptions(IReadOnlyDsnParamStore store) => ForwardedOptions(Resolve(store));
-
-    public bool HasConnectionDetails(IReadOnlyDsnParamStore store) => store.Keys.Any(key => !_dsnParamsRegistry.TryGet(key, out var param) || param.Forwarding == DsnParamForwarding.Forwarded);
+    public MapField<string, ConfigSetting> ToCoreOptions(IReadOnlyDsnParamStore store) =>
+        ForwardedOptions(Resolve(store));
 
     private void ApplyHandlers(string key, string? rawValue, IDsnParamStore store)
     {
-        if (!_dsnParamsRegistry.TryGet(key, out var param) || param.WriteHandlers.Count == 0)
+        if (!store.Registry.TryGet(key, out var param) || param.WriteHandlers.Count == 0)
             return;
 
         var context = new DsnParamContext(param.Name, rawValue, _logger);
@@ -71,28 +74,30 @@ internal sealed class DsnHandler : IDsnHandler
         var options = new MapField<string, ConfigSetting>();
         foreach (var key in resolved.Keys)
         {
-            if (resolved.TryGetValue(key, out var value) && IsForwarded(key))
+            if (!resolved.TryGetValue(key, out var value))
+                continue;
+
+            if (!resolved.Registry.TryGet(key, out var param))
                 options[key] = new ConfigSetting { StringValue = value };
+            else if (IsForwarded(param) && value.Length > 0)
+                options[param.Name] = new ConfigSetting { StringValue = value };
         }
 
         return options;
     }
 
-    private bool IsForwarded(string key)
+    private bool IsForwarded(DsnParam param)
     {
-        if (!_dsnParamsRegistry.TryGet(key, out var param))
-            return true;
-
         switch (param.Forwarding)
         {
             case DsnParamForwarding.Unsupported:
-                _logger.UnsupportedParameterIgnored(key);
+                _logger.UnsupportedParameterIgnored(param.Name);
                 return false;
             case DsnParamForwarding.Transposed:
-                _logger.TransposedParameterNotSent(key);
+                _logger.TransposedParameterNotSent(param.Name);
                 return false;
             case DsnParamForwarding.WrapperOnly:
-                _logger.WrapperOnlyParameterNotSent(key);
+                _logger.WrapperOnlyParameterNotSent(param.Name);
                 return false;
             default:
                 return true;

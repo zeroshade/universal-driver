@@ -18,17 +18,27 @@ internal sealed class DsnParamStore : IDsnParamStore, IReadOnlyDsnParamStore
     private readonly ConcurrentDictionary<DsnParam, Lazy<ParamMemo>> _memos = [];
     private volatile bool _isReadOnly;
 
-    /// <summary>Creates an empty store.</summary>
+    /// <summary>Creates an empty store of the parameters of <see cref="DsnParamsRegistry.Instance"/>.</summary>
     /// <param name="logger">The store's <see cref="Logger"/>.</param>
     internal DsnParamStore(ILogger logger)
+        : this(logger, DsnParamsRegistry.Instance)
+    {
+    }
+
+    /// <summary>Creates an empty store of the parameters of <paramref name="registry"/>.</summary>
+    /// <param name="logger">The store's <see cref="Logger"/>.</param>
+    /// <param name="registry">The store's <see cref="Registry"/>.</param>
+    internal DsnParamStore(ILogger logger, DsnParamsRegistry registry)
     {
         Logger = logger;
+        Registry = registry;
     }
 
     /// <summary>Creates a store holding a copy of <paramref name="source"/>.</summary>
     private DsnParamStore(IReadOnlyDsnParamStore source)
     {
         Logger = source.Logger;
+        Registry = source.Registry;
 
         foreach (var key in source.Keys)
         {
@@ -39,7 +49,12 @@ internal sealed class DsnParamStore : IDsnParamStore, IReadOnlyDsnParamStore
 
     public ILogger Logger { get; }
 
+    public DsnParamsRegistry Registry { get; }
+
     public IEnumerable<string> Keys => _values.Keys;
+
+    /// <summary>The handler that resolved and validated this store, or null when no handler did.</summary>
+    internal IDsnHandler? ResolvedBy { get; private set; }
 
     public bool TryGetValue(string key, [NotNullWhen(true)] out string? value) => _values.TryGetValue(key, out value);
 
@@ -74,27 +89,22 @@ internal sealed class DsnParamStore : IDsnParamStore, IReadOnlyDsnParamStore
 
     public bool TryRead<T>(DsnParam<T> param, [MaybeNullWhen(false)] out T read, List<SnowflakeDriverException> failures)
     {
-        var context = new DsnParamContext(param.Name, null, Logger);
-        var failuresBefore = failures.Count;
         var readValue = TryReadValue(param, out read, failures);
-        if (!readValue && failures.Count != failuresBefore)
+        if (!readValue)
             return false;
 
+        var context = new DsnParamContext(param.Name, null, Logger);
         var accepted = true;
-        SnowflakeDriverException? error = null;
         foreach (var validator in param.Validators)
         {
-            if (readValue && validator.TryValidate(context, this, read!, out error))
+            if (validator.TryValidate(context, this, read!, out var error))
                 continue;
 
-            if (!readValue && validator.TryValidateEmpty(context, this, ref error))
-                continue;
-
-            failures.Add(error!);
+            failures.Add(error);
             accepted = false;
         }
 
-        return readValue && accepted;
+        return accepted;
     }
 
     /// <remarks>
@@ -115,35 +125,22 @@ internal sealed class DsnParamStore : IDsnParamStore, IReadOnlyDsnParamStore
         return outcome.Found;
     }
 
-    public bool HasConnectionDetails() => Keys.Any(key => !DsnParamsRegistry.Instance.TryGet(key, out var param) || param.Forwarding == DsnParamForwarding.Forwarded);
-
-    /// <summary>Copies <paramref name="source"/> with the value of every forwarded parameter as sf_core takes it.</summary>
+    /// <summary>Whether the store sets a key that is sent to sf_core.</summary>
     /// <remarks>
-    /// <para>
-    /// A forwarded parameter without read handlers that <paramref name="source"/> leaves absent or empty gets its default,
-    /// written through its write handlers. Then each forwarded parameter with read handlers gets what those handlers read,
-    /// which falls back to its default when <paramref name="source"/> leaves it absent. Both are formatted by
-    /// <see cref="DsnParser.FormatForCore{T}"/>.
-    /// </para>
-    /// <para>
-    /// The defaults are written first, so a read handler sees them. A parameter with read handlers gets no default
-    /// written, so its own read handlers still see whether the caller set it. The copy keeps the outcome of each read
-    /// along the way, so no read handler runs again when the copy is read.
-    /// </para>
-    /// <para>
-    /// Nothing is written when <paramref name="source"/> sets no key: sf_core then reads the connection from
-    /// <c>connections.toml</c>, and a value sent with the options would override the file.
-    /// </para>
+    /// Keys the wrapper reads itself, such as the pool settings, or does not support do not count. A key that is not in
+    /// <see cref="Registry"/> counts, because it is forwarded as given.
     /// </remarks>
-    internal static DsnParamStore Copy(IReadOnlyDsnParamStore source, DsnParamsRegistry registry)
+    public bool HasConnectionDetails() => Keys.Any(key => !Registry.TryGet(key, out var param) || param.Forwarding == DsnParamForwarding.Forwarded);
+
+    public DsnParamStore Copy()
     {
-        var copy = new DsnParamStore(source);
+        var copy = new DsnParamStore(this);
         if (!copy.HasConnectionDetails())
             return copy;
 
-        registry.Accept(new DefaultWriter(copy));
+        Registry.Accept(new DefaultWriter(copy));
         var reader = new DsnParamStore(copy) { _isReadOnly = true };
-        registry.Accept(new ReadKeeper(reader, copy));
+        Registry.Accept(new ReadKeeper(reader, copy));
 
         foreach (var memo in reader._memos)
             copy._memos.TryAdd(memo.Key, memo.Value);
@@ -152,12 +149,14 @@ internal sealed class DsnParamStore : IDsnParamStore, IReadOnlyDsnParamStore
     }
 
     /// <summary>Makes this store read-only and returns this same instance.</summary>
+    /// <param name="resolvedBy">The store's <see cref="ResolvedBy"/>.</param>
     /// <remarks>
     /// Every later <see cref="SetValue"/> or <see cref="RemoveKey"/> on this store throws, and each parameter's first read
     /// is kept for the reads after it.
     /// </remarks>
-    internal IReadOnlyDsnParamStore Freeze()
+    internal IReadOnlyDsnParamStore Freeze(IDsnHandler? resolvedBy = null)
     {
+        ResolvedBy = resolvedBy;
         _isReadOnly = true;
         return this;
     }
@@ -177,7 +176,7 @@ internal sealed class DsnParamStore : IDsnParamStore, IReadOnlyDsnParamStore
             if (raw is not null && param.Default is not null)
                 Logger.EmptyParameterUsesDefault(param.Name);
 
-            if (param.Default is null)
+            if (param.Default is null && !param.HasReadHandlers)
                 return false;
 
             read = param.Default;
@@ -193,9 +192,9 @@ internal sealed class DsnParamStore : IDsnParamStore, IReadOnlyDsnParamStore
         }
 
         var context = new DsnParamContext(param.Name, null, Logger);
-        read = param.ReadHandlers.Aggregate(read, (current, handler) => handler.OnRead(context, this, current));
+        read = param.ReadHandlers.Aggregate(read!, (current, handler) => handler.OnRead(context, this, current));
 
-        return true;
+        return read is not null;
     }
 
     /// <summary>The outcome of reading one parameter.</summary>

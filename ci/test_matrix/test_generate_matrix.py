@@ -876,6 +876,36 @@ class BlockListShapeTests(unittest.TestCase):
                     )
 
 
+class MacosNightlyOnlyTests(unittest.TestCase):
+    """Every matrix driver defers macOS hosts to the nightly cartesian product."""
+
+    MODELS = ["core", "core_fips", "odbc", "odbc_reference", "python", "dotnet"]
+
+    def test_macos_cells_are_nightly_only(self) -> None:
+        for driver in self.MODELS:
+            with self.subTest(driver=driver):
+                rows = gm.generate(gm.MODELS_DIR / f"{driver}.py", driver)
+                macos = [r for r in rows if "macos" in str(r.get("os", ""))]
+                self.assertTrue(macos, f"{driver} must still have macOS nightly cells")
+                for r in macos:
+                    self.assertEqual(
+                        r["trigger_level"],
+                        "nightly",
+                        f"{driver} {r.get('name')} should be nightly-only, "
+                        f"got {r['trigger_level']}",
+                    )
+                for level in ("pr", "merge_queue", "merge"):
+                    leaked = [
+                        r.get("name")
+                        for r in gm.filter_active(rows, level)
+                        if "macos" in str(r.get("os", ""))
+                    ]
+                    self.assertFalse(
+                        leaked,
+                        f"{driver} macOS must not run at {level}; got {leaked}",
+                    )
+
+
 class ApplyConstraintsTests(unittest.TestCase):
     """
     apply_constraints just runs every predicate over the combo and ANDs the
@@ -949,12 +979,12 @@ class OdbcMatrixTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.gha = gm.generate(ODBC_PATH, "odbc")
 
-    def test_pr_has_all_major_platforms(self) -> None:
+    def test_pr_has_linux_and_windows_platforms(self) -> None:
         pr_artifacts = {r["driver_artifact"] for r in self.gha if r["trigger_level"] == "pr"}
-        self.assertIn("Linux x64", pr_artifacts)
-        self.assertIn("macOS ARM64", pr_artifacts)
-        self.assertIn("Windows x64", pr_artifacts)
-        self.assertIn("Windows x86", pr_artifacts)
+        self.assertEqual(
+            pr_artifacts,
+            {"Linux x64", "Windows x64", "Windows x86"},
+        )
 
     def test_windows_x86_present(self) -> None:
         x86_rows = [r for r in self.gha if r.get("driver_artifact") == "Windows x86"]
@@ -1351,32 +1381,24 @@ class PythonMatrixTests(unittest.TestCase):
         ]
         self.assertEqual([r["py"] for r in mq_native], ["3.13"])
 
-    def test_no_duplicate_macos_rows_at_push_to_main(self) -> None:
-        # Regression test for the python.py MERGE_VALID/PR_CELLS sync invariant.
-        # macOS rows come from pairwise (trigger_level="merge") and appear at
-        # push-to-main scope (filter_active("merge") is cumulative).
-        # merge_valid() pins macos-arm to one combo; macos-x64 (macos-15-intel)
-        # is deferred entirely to nightly (Rosetta 2 simulation is slow).
-        push_scope = ("pr", "merge_queue", "merge")
-        push_macos_arm = [
-            r for r in self.gha
-            if r["os"] == "macos-latest" and r["trigger_level"] in push_scope
-        ]
-        self.assertEqual(
-            len(push_macos_arm), 1,
-            f"expected exactly one macos-arm row at push-to-main scope; "
-            f"got {[r['name'] for r in push_macos_arm]}. "
-            f"This usually means the merge_valid() pin for macos-arm has drifted.",
-        )
-        push_intel = [
-            r for r in self.gha
-            if r["os"] == "macos-15-intel" and r["trigger_level"] in push_scope
-        ]
-        self.assertEqual(
-            len(push_intel), 0,
-            f"expected no macos-x64 rows at push-to-main scope (deferred to nightly); "
-            f"got {[r['name'] for r in push_intel]}",
-        )
+    def test_macos_python_is_nightly_only(self) -> None:
+        macos_runners = {"macos-latest", "macos-15-intel"}
+        macos = [r for r in self.gha if r["os"] in macos_runners]
+        self.assertTrue(macos, "expected macOS rows in the python nightly cartesian product")
+        for r in macos:
+            self.assertEqual(
+                r["trigger_level"],
+                "nightly",
+                f"{r['name']} should be nightly-only, got {r['trigger_level']}",
+            )
+        for level in ("pr", "merge_queue", "merge"):
+            active = {r["os"] for r in gm.filter_active(self.gha, level)}
+            self.assertTrue(
+                active.isdisjoint(macos_runners),
+                f"macOS Python must not run at {level}; got {sorted(active & macos_runners)}",
+            )
+        self.assertNotIn("macos_arm", gm.build_targets("python", "push"))
+        self.assertNotIn("macos_x86", gm.build_targets("python", "push"))
 
 
 class CoreMatrixTests(unittest.TestCase):
@@ -1384,23 +1406,15 @@ class CoreMatrixTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.gha = gm.generate(CORE_PATH, "core")
 
-    def test_comparison_coverage_plan_has_same_two_cells_at_every_scope(self) -> None:
-        expected = [
-            "coverage-rust-macos-arm-aws",
-            "coverage-rust-ubuntu-x64-aws",
-        ]
-        for level in ("pr", "merge", "nightly"):
+    def test_comparison_coverage_plan_uses_the_ubuntu_pr_cell(self) -> None:
+        expected = ["coverage-rust-ubuntu-x64-aws"]
+        for level in ("pr", "merge_queue", "merge", "nightly"):
             with self.subTest(level=level):
                 eligible, artifacts = rust_coverage_plan.coverage_plan(
                     gm.filter_active(self.gha, level), self.gha
                 )
                 self.assertTrue(eligible)
                 self.assertEqual(artifacts, expected)
-        self.assertFalse(
-            rust_coverage_plan.coverage_plan(
-                gm.filter_active(self.gha, "merge_queue"), self.gha
-            )[0]
-        )
 
     def test_coverage_plan_rejects_missing_changed_or_duplicate_cells(self) -> None:
         rows = gm.filter_active(self.gha, "pr")
@@ -1440,7 +1454,7 @@ class CoreMatrixTests(unittest.TestCase):
         for event, ref, level, eligible, nightly_eligible in (
             ("pull_request", "refs/pull/1/merge", "pr", True, False),
             ("pull_request", "refs/pull/1/merge", "nightly", True, False),
-            ("merge_group", "refs/heads/gh-readonly-queue/main/pr-1", "merge_queue", False, False),
+            ("merge_group", "refs/heads/gh-readonly-queue/main/pr-1", "merge_queue", True, False),
             ("push", "refs/heads/main", "merge", True, False),
             ("schedule", "refs/heads/main", "nightly", True, True),
             ("workflow_dispatch", "refs/heads/main", "nightly", True, True),
@@ -1468,7 +1482,7 @@ class CoreMatrixTests(unittest.TestCase):
                 self.assertEqual(baseline.exists(), eligible)
                 self.assertEqual(nightly.exists(), nightly_eligible)
                 if eligible:
-                    self.assertEqual(len(json.loads(baseline.read_text())["artifacts"]), 2)
+                    self.assertEqual(len(json.loads(baseline.read_text())["artifacts"]), 1)
                 if nightly_eligible:
                     self.assertEqual(len(json.loads(nightly.read_text())["artifacts"]), 6)
 
@@ -1484,11 +1498,11 @@ class CoreMatrixTests(unittest.TestCase):
         self.assertIn("path: coverage-pr/lcov.info", workflow)
         self.assertIn("name: nightly-rust-${{ matrix.name }}-${{ matrix.cloud_provider }}", workflow)
 
-    def test_pr_has_all_four_cells(self) -> None:
+    def test_pr_has_linux_and_windows_cells(self) -> None:
         names = {r["name"] for r in self.gha if r["trigger_level"] == "pr"}
         self.assertEqual(
             names,
-            {"ubuntu-x64", "macos-arm", "windows-arm-nonfips", "windows-x86"},
+            {"ubuntu-x64", "windows-arm-nonfips", "windows-x86"},
         )
 
     def test_pr_cells_pinned_to_aws(self) -> None:
@@ -1563,23 +1577,130 @@ class CoreMatrixTests(unittest.TestCase):
                         "ubuntu-x64 is in MERGE_QUEUE_CELLS — merge_queue_cell must be True")
 
 
+class SkipCellsTests(unittest.TestCase):
+    """`--skip-cells`: rows left out of `--emit-active` by cell name."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.gha = gm.generate(CORE_PATH, "core")
+
+    def cli(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(Path(__file__).parent / "generate_matrix.py"), *args],
+            capture_output=True, text=True,
+        )
+
+    def outputs(self, event: str, skip: str) -> dict[str, str]:
+        result = self.cli("--driver", "core", "--event", event, "--labels", "", "--emit-active", "--skip-cells", skip)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pairs = [line.split("=", 1) for line in result.stdout.splitlines()]
+        self.assertEqual([k for k, _ in pairs], ["test_cells", "matrix"], result.stdout)
+        return dict(pairs)
+
+    def emitted(self, event: str, skip: str) -> list[dict]:
+        return json.loads(self.outputs(event, skip)["matrix"])
+
+    def job_rows(self, level: str) -> list[dict]:
+        return [r for r in gm.filter_active(self.gha, level) if r["os"] in ("ubuntu-latest", "macos-latest")]
+
+    def test_core_cell_names_are_unique_at_every_level(self) -> None:
+        for level in gm.TRIGGER_LEVELS:
+            names = [gm.CELL_NAME["core"](r) for r in gm.filter_active(self.gha, level)]
+            self.assertEqual(len(names), len(set(names)), level)
+        self.assertIn("rust-core-ubuntu-x64-gcp", [gm.CELL_NAME["core"](r) for r in self.gha])
+
+    def test_empty_value_emits_today_matrix(self) -> None:
+        for event in ("pull_request", "merge_group", "push", "schedule"):
+            with self.subTest(event=event):
+                self.assertEqual(self.emitted(event, ""),
+                                 gm.filter_active(self.gha, gm.level_for_event(event)))
+
+    def test_named_cells_are_dropped_exactly(self) -> None:
+        active = gm.filter_active(self.gha, "nightly")
+        cases = {
+            "rust-core-ubuntu-x64-aws": {("ubuntu-x64", "aws")},
+            "rust-core-ubuntu-x64-gcp,rust-core-macos-arm-azure": {("ubuntu-x64", "gcp"), ("macos-arm", "azure")},
+            # Unknown names, another driver's cell, a bare platform name and a prefix remove nothing.
+            "no-such-cell,jdbc-java8-aws,ubuntu-x64,ubuntu-x64-aws,rust-core-ubuntu-x64,rust-core-ubuntu": set(),
+        }
+        for skip, dropped in cases.items():
+            with self.subTest(skip=skip):
+                rows = self.emitted("schedule", skip)
+                self.assertEqual(rows, [r for r in active if (r["name"], r["cloud_provider"]) not in dropped])
+
+    def test_every_test_cell_named_leaves_only_windows_rows(self) -> None:
+        names = ",".join(gm.CELL_NAME["core"](r) for r in self.job_rows("pr"))
+        rows = self.emitted("pull_request", names)
+        self.assertEqual({r["name"] for r in rows}, {"windows-arm-nonfips", "windows-x86"})
+
+    def test_test_cells_counts_test_rows_before_the_skip(self) -> None:
+        for event, level in (("pull_request", "pr"), ("schedule", "nightly")):
+            with self.subTest(event=event):
+                rows = self.job_rows(level)
+                self.assertGreater(len(rows), 0)
+                self.assertEqual(self.outputs(event, "")["test_cells"], str(len(rows)))
+                self.assertEqual(self.outputs(event, gm.CELL_NAME["core"](rows[0]))["test_cells"], str(len(rows)))
+
+    def test_windows_cells_are_errors(self) -> None:
+        # At schedule scope each Windows platform has a row per cloud and its job
+        # runs the first; leaving the first out would re-target the job, not skip it.
+        windows_arm = [r["cloud_provider"] for r in gm.filter_active(self.gha, "nightly")
+                       if r["name"] == "windows-arm-nonfips"]
+        self.assertGreater(len(windows_arm), 1)
+        self.assertEqual(windows_arm[0], "aws")
+        for event, skip in (("schedule", "rust-core-windows-arm-nonfips-aws"),
+                            ("pull_request", "rust-core-ubuntu-x64-aws,rust-core-windows-x86-gcp")):
+            with self.subTest(event=event, skip=skip):
+                result = self.cli("--driver", "core", "--event", event, "--emit-active", "--skip-cells", skip)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertNotIn("matrix=", result.stdout)
+                self.assertIn(skip.split(",")[-1], result.stderr)
+                self.assertIn("cannot be skipped", result.stderr)
+
+    def test_unsupported_uses_are_errors(self) -> None:
+        for args in (("--driver", "python", "--event", "pull_request", "--emit-active", "--skip-cells", "x"),
+                     ("--driver", "core", "--event", "pull_request", "--emit-build-targets", "--skip-cells", "x")):
+            with self.subTest(args=args):
+                result = self.cli(*args)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("--skip-cells", result.stderr)
+        # An empty value is no use of the option, whatever the driver.
+        result = self.cli("--driver", "python", "--event", "pull_request", "--emit-active", "--skip-cells", "")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class CoreFipsMatrixTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.gha = gm.generate(CORE_FIPS_PATH, "core_fips")
 
-    def test_pr_has_every_supported_fips_host(self) -> None:
+    def test_pr_has_linux_and_windows_fips_hosts(self) -> None:
         names = {r["name"] for r in self.gha if r["trigger_level"] == "pr"}
         self.assertEqual(
             names,
             {
                 "ubuntu-x64",
                 "ubuntu-arm",
-                "macos-x64",
-                "macos-arm",
                 "windows-x64",
             },
         )
+
+    def test_macos_fips_is_nightly_only(self) -> None:
+        macos = [r for r in self.gha if r["name"] in {"macos-x64", "macos-arm"}]
+        self.assertEqual({r["name"] for r in macos}, {"macos-x64", "macos-arm"})
+        for r in macos:
+            self.assertEqual(
+                r["trigger_level"],
+                "nightly",
+                f"{r['name']} should be nightly-only, got {r['trigger_level']}",
+            )
+        macos_hosts = {"macos-x64", "macos-arm"}
+        for level in ("pr", "merge_queue", "merge"):
+            active = {r["name"] for r in gm.filter_active(self.gha, level)}
+            self.assertTrue(
+                active.isdisjoint(macos_hosts),
+                f"macOS FIPS must not run at {level}; got {sorted(active & macos_hosts)}",
+            )
 
     def test_windows_fips_uses_x64_msvc_on_windows_2022(self) -> None:
         windows = next(r for r in self.gha if r["name"] == "windows-x64")
@@ -1600,12 +1721,24 @@ class CoreFipsMatrixTests(unittest.TestCase):
         rows = gm.filter_active(self.gha, "merge_queue")
         self.assertEqual([r["name"] for r in rows], ["ubuntu-x64"])
 
-    def test_all_hosts_run_at_every_cumulative_scope(self) -> None:
-        expected = {r["name"] for r in self.gha}
-        for level in ("pr", "merge", "nightly"):
+    def test_all_hosts_run_at_nightly(self) -> None:
+        expected = {
+            "ubuntu-x64",
+            "ubuntu-arm",
+            "macos-x64",
+            "macos-arm",
+            "windows-x64",
+        }
+        self.assertEqual({r["name"] for r in self.gha}, expected)
+        self.assertEqual(
+            {r["name"] for r in gm.filter_active(self.gha, "nightly")},
+            expected,
+        )
+        pr_and_merge = {"ubuntu-x64", "ubuntu-arm", "windows-x64"}
+        for level in ("pr", "merge"):
             self.assertEqual(
                 {r["name"] for r in gm.filter_active(self.gha, level)},
-                expected,
+                pr_and_merge,
             )
 
 
@@ -1632,18 +1765,23 @@ class OdbcReferenceMatrixTests(unittest.TestCase):
         self.assertEqual(by_name["macOS Universal + iODBC"]["driver_manager"], "iodbc")
         self.assertEqual(by_name["macOS Universal"]["driver_manager"], "unixodbc")
 
-    def test_every_cumulative_scope_runs_every_lane(self) -> None:
-        for level in ("pr", "merge", "nightly"):
+    def test_every_cumulative_scope_runs_linux_and_windows(self) -> None:
+        pr_and_merge = {"Linux x64", "Windows x64"}
+        for level in ("pr", "merge"):
             self.assertEqual(
                 {r["name"] for r in gm.filter_active(self.gha, level)},
-                self.ALL_LANES,
+                pr_and_merge,
                 level,
             )
+        self.assertEqual(
+            {r["name"] for r in gm.filter_active(self.gha, "nightly")},
+            self.ALL_LANES,
+        )
 
-    def test_merge_queue_runs_only_macos_iodbc(self) -> None:
+    def test_merge_queue_runs_only_linux_x64(self) -> None:
         self.assertEqual(
             [r["name"] for r in gm.filter_active(self.gha, "merge_queue")],
-            ["macOS Universal + iODBC"],
+            ["Linux x64"],
         )
 
     def test_required_keys_on_every_row(self) -> None:
@@ -1730,7 +1868,6 @@ class DotnetMatrixTests(unittest.TestCase):
         self.assertEqual(
             self._keys("pr", "e2e"),
             [
-                ("e2e", "macos-latest", "arm", "gcp", "net11.0"),
                 ("e2e", "ubuntu-latest", "x64", "aws", "net11.0"),
                 ("e2e", "windows-latest", "x64", "azure", "net481"),
                 ("e2e", "windows-latest", "x86", "azure", "net481"),
@@ -1747,7 +1884,6 @@ class DotnetMatrixTests(unittest.TestCase):
         self.assertEqual(
             self._keys("merge_queue"),
             [
-                ("e2e", "macos-latest", "arm", "gcp", "net11.0"),
                 ("e2e", "ubuntu-latest", "x64", "aws", "net11.0"),
                 ("e2e", "windows-latest", "x64", "azure", "net481"),
                 ("e2e_old", "ubuntu-latest", "x64", "aws", "net11.0"),
@@ -1763,7 +1899,6 @@ class DotnetMatrixTests(unittest.TestCase):
         self.assertEqual(
             self._keys("merge", "unit"),
             [
-                ("unit", "macos-latest", "arm", None, "net11.0"),
                 ("unit", "ubuntu-latest", "x64", None, "net11.0"),
                 ("unit", "windows-latest", "x64", None, "net11.0"),
                 ("unit", "windows-latest", "x64", None, "net481"),
@@ -1778,7 +1913,11 @@ class DotnetMatrixTests(unittest.TestCase):
             if r["mode"] == "e2e"
         ]
         pairs = {(r["os"], r["cloud_provider"]) for r in rows}
-        want = {(os_, cloud) for os_ in self.OSES for cloud in self.CLOUDS}
+        want = {
+            (os_, cloud)
+            for os_ in ("ubuntu-latest", "windows-latest")
+            for cloud in self.CLOUDS
+        }
         self.assertEqual(pairs, want)
         unix_kinds = {
             "framework" if r["dotnet_version"] == "net481" else "modern"
@@ -1895,9 +2034,11 @@ class DotnetMatrixTests(unittest.TestCase):
             tfms = {r["dotnet_version"] for r in nightly if r["arch"] == "x86" and r["mode"] == mode}
             self.assertEqual(tfms, {"net472", "net481", "net8.0", "net9.0", "net10.0", "net11.0"}, mode)
 
-    def test_net11_runs_on_every_os_at_pr_or_merge(self) -> None:
+    def test_net11_runs_on_linux_and_windows_at_pr_or_merge(self) -> None:
         rows = [r for r in gm.filter_active(self.gha, "merge") if r["dotnet_version"] == "net11.0"]
-        self.assertEqual({r["os"] for r in rows}, self.OSES)
+        self.assertEqual({r["os"] for r in rows}, {"ubuntu-latest", "windows-latest"})
+        nightly = [r for r in gm.filter_active(self.gha, "nightly") if r["dotnet_version"] == "net11.0"]
+        self.assertEqual({r["os"] for r in nightly}, self.OSES)
 
 
 class JsonMergeQueueCellsTests(unittest.TestCase):
@@ -2424,18 +2565,18 @@ class OdbcBuildMatrixTests(unittest.TestCase):
                 self.assertNotIn("msvc_arch", entry, name)
                 self.assertNotIn("vcpkg_triplet", entry, name)
 
-    def test_pr_count_at_4(self) -> None:
-        # Pin the post-MERGE_VALID PR-level count: 4 driver flavours
-        # (Linux x64, macOS ARM64, Windows x64, Windows x86).
+    def test_pr_count_at_3(self) -> None:
+        # Pin the post-MERGE_VALID PR-level count: 3 driver flavours
+        # (Linux x64, Windows x64, Windows x86). macOS ARM64 is nightly-only.
         # Windows ARM64 is only at merge_queue level via MERGE_QUEUE_CELLS.
         self.assertEqual(
-            len(self.matrix_pr), 4,
-            f"expected 4 PR-level driver builds; got {len(self.matrix_pr)}: "
+            len(self.matrix_pr), 3,
+            f"expected 3 PR-level driver builds; got {len(self.matrix_pr)}: "
             f"{[e['name'] for e in self.matrix_pr]}",
         )
         self.assertEqual(
             {e["name"] for e in self.matrix_pr},
-            {"Linux x64", "macOS ARM64", "Windows x64", "Windows x86"},
+            {"Linux x64", "Windows x64", "Windows x86"},
         )
 
     def test_merge_group_includes_linux_x64(self) -> None:

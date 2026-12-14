@@ -27,12 +27,63 @@ public sealed class ColumnConverterFactoryTest
         Assert.IsType<FixedColumnConverter>(converter);
     }
 
+    [SnowflakeTheory(RetriesCount = RetriesCount.NoRetries)]
+    [InlineData("boolean", false, true)]
+    [InlineData("BOOLEAN", false, false)]
+    [InlineData("Boolean", true, false)]
+    [InlineData("BOOLEAN", true, true)]
+    public void BooleanColumnsGetTheBooleanConverterWithTheResultOptions(string type, bool old, bool arrow)
+    {
+        var options = new ConversionOptions(old, arrow ? ResultShape.Arrow : ResultShape.Json);
+
+        var converter = ColumnConverterFactory.Instance.Create(UnitBatches.Column("C1", type), options);
+
+        var boolean = Assert.IsType<BooleanColumnConverter>(converter);
+        Assert.Equal(options, boolean.Options);
+        Assert.Equal("BOOLEAN", boolean.SnowflakeType);
+        Assert.Equal(typeof(bool), boolean.FieldType);
+    }
+
     [SnowflakeFact(RetriesCount = RetriesCount.NoRetries)]
     public void FixedColumnsWithAScaleGetTheStub()
     {
         var converter = ColumnConverterFactory.Instance.Create(UnitBatches.FixedColumn(scale: 2), ConversionOptions.Default);
 
         Assert.IsType<NotImplementedColumnConverter>(converter);
+    }
+
+    [SnowflakeFact(RetriesCount = RetriesCount.NoRetries)]
+    public void TimestampNtzColumnsGetTheTimestampNtzConverter()
+    {
+        var converter = ColumnConverterFactory.Instance.Create(UnitBatches.TimestampNtzColumn(scale: 3), ConversionOptions.Default);
+
+        Assert.IsType<TimestampNtzColumnConverter>(converter);
+    }
+
+    [SnowflakeFact(RetriesCount = RetriesCount.NoRetries)]
+    public void TimestampNtzColumnsWithoutAScaleReadNanoseconds()
+    {
+        var converter = ColumnConverterFactory.Instance.Create(UnitBatches.Column("C1", "timestamp_ntz"), ConversionOptions.Default);
+        converter.Bind(UnitBatches.Int64(1_500_000_000L));
+
+        Assert.Equal(new DateTime(1970, 1, 1, 0, 0, 1, 500, DateTimeKind.Unspecified), converter.Get<DateTime>(0));
+    }
+
+    [SnowflakeFact(RetriesCount = RetriesCount.NoRetries)]
+    public void TimestampTzColumnsGetTheTimestampTzConverter()
+    {
+        var converter = ColumnConverterFactory.Instance.Create(UnitBatches.TimestampTzColumn(scale: 3), ConversionOptions.Default);
+
+        Assert.IsType<TimestampTzColumnConverter>(converter);
+    }
+
+    [SnowflakeFact(RetriesCount = RetriesCount.NoRetries)]
+    public void TimestampTzColumnsWithoutAScaleReadTheEpochStruct()
+    {
+        var converter = ColumnConverterFactory.Instance.Create(UnitBatches.Column("C1", "timestamp_tz"), ConversionOptions.Default);
+        converter.Bind(UnitBatches.TimestampTzEpochs((1L, 500_000_000, 1440)));
+
+        Assert.Equal(new DateTimeOffset(1970, 1, 1, 0, 0, 1, 500, TimeSpan.Zero), converter.Get<DateTimeOffset>(0));
     }
 
     [SnowflakeTheory(RetriesCount = RetriesCount.NoRetries)]
@@ -66,7 +117,15 @@ public sealed class ColumnConverterFactoryTest
 
     [SnowflakeTheory(RetriesCount = RetriesCount.NoRetries)]
     [InlineData("real")]
-    [InlineData("boolean")]
+    [InlineData("REAL")]
+    public void RealColumnsGetTheRealConverter(string type)
+    {
+        var converter = ColumnConverterFactory.Instance.Create(UnitBatches.Column("C1", type), ConversionOptions.Default);
+
+        Assert.IsType<RealColumnConverter>(converter);
+    }
+
+    [SnowflakeTheory(RetriesCount = RetriesCount.NoRetries)]
     [InlineData("timestamp_ltz")]
     [InlineData("variant")]
     [InlineData("geography")]

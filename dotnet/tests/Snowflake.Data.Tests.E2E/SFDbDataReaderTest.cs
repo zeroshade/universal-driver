@@ -484,9 +484,6 @@ public sealed class SFDbDataReaderTest : LiveE2ETestBase
     [MemberData(nameof(TimestampNtzCases))]
     public async Task ShouldReadInsertedTimestampNtzValuesAsync(string? inputTimeStr, int? precision)
     {
-        // TODO(SNOW-4483010): TIMESTAMP_NTZ conversion
-        Skip.FutureMilestone();
-
         await AssertGetDateAndOrTimeAsync(ResultFormat, inputTimeStr, precision, "TIMESTAMP_NTZ", TestContext.Current.CancellationToken).ConfigureAwait(false);
     }
 
@@ -495,9 +492,6 @@ public sealed class SFDbDataReaderTest : LiveE2ETestBase
     [MemberData(nameof(TimestampTzOffsetCases))]
     public async Task ShouldPreserveTimestampTzOffsetAsync(int timezoneOffsetInHours)
     {
-        // TODO(SNOW-4483010): TIMESTAMP_TZ conversion
-        Skip.FutureMilestone();
-
         var tableName = UniqueName();
         using var conn = await OpenConnectionAsync(ResultFormat, TestContext.Current.CancellationToken).ConfigureAwait(false);
         try
@@ -1370,9 +1364,6 @@ public sealed class SFDbDataReaderTest : LiveE2ETestBase
     [SnowflakeFact]
     public async Task ShouldReportHasRowsForEachStatementResultAsync()
     {
-        // TODO(SNOW-4429197): multi-statement execution
-        Skip.FutureMilestone();
-
         using var conn = await OpenConnectionAsync(ResultFormat, TestContext.Current.CancellationToken).ConfigureAwait(false);
 
         ExecuteNonQuery(conn, "ALTER SESSION SET ENABLE_FIX_1758055_ADD_ARROW_SUPPORT_FOR_MULTI_STMTS = TRUE");
@@ -1388,20 +1379,20 @@ public sealed class SFDbDataReaderTest : LiveE2ETestBase
         ValidateResultFormat(reader, ResultFormat);
 
         Assert.True(reader.HasRows);
-        reader.Read();
+        Assert.True(reader.Read());
         Assert.True(reader.HasRows);
-        reader.NextResult();
+        Assert.True(reader.NextResult());
 
         Assert.False(reader.HasRows);
-        reader.NextResult();
+        Assert.True(reader.NextResult());
 
         Assert.True(reader.HasRows);
-        reader.Read();
+        Assert.True(reader.Read());
         Assert.True(reader.HasRows);
-        reader.NextResult();
+        Assert.True(reader.NextResult());
 
         Assert.False(reader.HasRows);
-        reader.NextResult();
+        Assert.False(reader.NextResult());
         Assert.False(reader.HasRows);
 
         reader.Close();
@@ -1454,9 +1445,6 @@ public sealed class SFDbDataReaderTest : LiveE2ETestBase
     [MemberData(nameof(TimestampTzCases))]
     public async Task ShouldReadTimestampTzAsync(string testValue, int scale)
     {
-        // TODO(SNOW-4483010): TIMESTAMP_TZ conversion
-        Skip.FutureMilestone();
-
         using var conn = await OpenConnectionAsync(ResultFormat, TestContext.Current.CancellationToken).ConfigureAwait(false);
 
         using var cmd = conn.CreateCommand();
@@ -1498,9 +1486,6 @@ public sealed class SFDbDataReaderTest : LiveE2ETestBase
     [MemberData(nameof(TimestampNtzValueCases))]
     public async Task ShouldReadTimestampNtzAsync(string testValue, int scale)
     {
-        // TODO(SNOW-4483010): TIMESTAMP_NTZ conversion
-        Skip.FutureMilestone();
-
         using var conn = await OpenConnectionAsync(ResultFormat, TestContext.Current.CancellationToken).ConfigureAwait(false);
 
         using var cmd = conn.CreateCommand();
