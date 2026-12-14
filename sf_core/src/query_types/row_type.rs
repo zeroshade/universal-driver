@@ -139,6 +139,10 @@ pub enum VectorElementType {
     Float32,
 }
 
+/// Snowflake's limit on a VECTOR's dimension. A null cell still allocates the
+/// whole dimension, so the decoders do not take a larger one on trust.
+const MAX_VECTOR_DIMENSION: usize = 4096;
+
 impl RowType {
     /// Rejects column metadata the result decoders cannot represent. The error
     /// is a message naming the column.
@@ -171,9 +175,8 @@ impl RowType {
             }
             RowType::Vector {
                 name, dimension, ..
-            } if i32::try_from(*dimension).is_err() => Err(format!(
-                "VECTOR column '{name}' has dimension {dimension}; the most is {}",
-                i32::MAX
+            } if *dimension > MAX_VECTOR_DIMENSION => Err(format!(
+                "VECTOR column '{name}' has dimension {dimension}; the most is {MAX_VECTOR_DIMENSION}"
             )),
             _ => Ok(()),
         }

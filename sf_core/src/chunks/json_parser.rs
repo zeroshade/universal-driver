@@ -122,8 +122,18 @@ fn check_row_count(expected_rows: Option<i32>, row_count: usize) -> Result<(), A
     }
 }
 
-fn row_syntax_error(e: impl std::fmt::Display) -> ArrowError {
-    ArrowError::JsonError(e.to_string())
+/// The library's own message quotes the row, and decode errors reach driver
+/// logs, so only the category and position are kept.
+macro_rules! row_syntax_error {
+    () => {
+        |e| {
+            ArrowError::JsonError(format!(
+                "Malformed JSON row: {:?} error at column {}",
+                e.classify(),
+                e.column(),
+            ))
+        }
+    };
 }
 
 fn column_count_error(expected: usize, actual: usize) -> ArrowError {
@@ -261,7 +271,7 @@ fn scan_json_row_sonic(line: &str, builders: &mut [ColumnBuilder]) -> Result<(),
     let expected_cols = builders.len();
     let mut col_idx = 0;
     for elem in sonic_rs::to_array_iter(line) {
-        let value = elem.map_err(row_syntax_error)?;
+        let value = elem.map_err(row_syntax_error!())?;
         if col_idx >= expected_cols {
             return Err(column_count_error(expected_cols, col_idx + 1));
         }
@@ -292,7 +302,7 @@ fn scan_json_row_sonic(line: &str, builders: &mut [ColumnBuilder]) -> Result<(),
 
 #[cfg(not(feature = "sonic-json"))]
 fn scan_json_row_serde(line: &str, builders: &mut [ColumnBuilder]) -> Result<(), ArrowError> {
-    let arr: Vec<serde_json::Value> = serde_json::from_str(line).map_err(row_syntax_error)?;
+    let arr: Vec<serde_json::Value> = serde_json::from_str(line).map_err(row_syntax_error!())?;
 
     if arr.len() != builders.len() {
         return Err(column_count_error(builders.len(), arr.len()));
@@ -710,9 +720,9 @@ impl ColumnBuilder {
                         } else if s.eq_ignore_ascii_case("false") {
                             false
                         } else {
-                            return Err(ArrowError::InvalidArgumentError(format!(
-                                "Cannot parse boolean: {s}",
-                            )));
+                            return Err(ArrowError::InvalidArgumentError(
+                                "Cannot parse boolean".to_string(),
+                            ));
                         }
                     }
                 };
@@ -1574,10 +1584,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn decode_errors_do_not_quote_the_row() {
+        for (row_type, data) in [
+            (RowType::text("t", true, 64, 256), r#"["SECRET\u12"]"#),
+            (RowType::text("t", true, 64, 256), r#"["SECRET" x]"#),
+            (RowType::boolean("b", true), r#"["SECRET"]"#),
+            (RowType::fixed("n", true, 10, 0), r#"["1SECRET"]"#),
+        ] {
+            let parser = JsonChunkParser {
+                row_types: vec![row_type],
+            };
+            let err = parser
+                .parse_chunk(data.as_bytes().to_vec(), None)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("SECRET"), "{err}");
+        }
+    }
+
     /// gosnowflake replaces a lone surrogate escape with U+FFFD; both scanners
     /// here reject it, along with every other malformed `\u` escape. An error
     /// raised by the JSON library itself is pinned by variant only, because its
-    /// text belongs to the library and sonic's quotes the row.
+    /// category names belong to the library.
     #[test]
     fn malformed_unicode_escapes_are_rejected() {
         let parser = JsonChunkParser {
@@ -1908,8 +1937,8 @@ mod tests {
                 "TIMESTAMP_NTZ column 'ts' has scale 10; the most is 9",
             ),
             (
-                RowType::vector("v", true, 2_147_483_648, VectorElementType::Int32),
-                "VECTOR column 'v' has dimension 2147483648; the most is 2147483647",
+                RowType::vector("v", true, 4097, VectorElementType::Int32),
+                "VECTOR column 'v' has dimension 4097; the most is 4096",
             ),
         ] {
             let message = format!("Invalid argument error: {message}");

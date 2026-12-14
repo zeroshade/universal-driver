@@ -367,13 +367,39 @@ pub(super) fn column_metadata_to_row_type(
         } else {
             Some(column_metadata.udt_output_type.clone())
         },
-        fields: None,
+        fields: column_fields_to_field_metadata(&column_metadata.fields),
     };
     (&temp_row_type)
         .try_into()
         .context(InvalidColumnMetadataSnafu {
             column: column_metadata.name.clone(),
         })
+}
+
+/// A VECTOR's element type and a structured type's members live in the nested
+/// fields; without them the column cannot be rebuilt.
+fn column_fields_to_field_metadata(
+    fields: &[NativeColumnMetadata],
+) -> Option<Vec<crate::rest::snowflake::query_response::FieldMetadata>> {
+    (!fields.is_empty()).then(|| {
+        fields
+            .iter()
+            .map(
+                |field| crate::rest::snowflake::query_response::FieldMetadata {
+                    type_: field.r#type.clone(),
+                    name: (!field.name.is_empty()).then(|| field.name.clone()),
+                    nullable: field.nullable,
+                    length: field.length.map(|v| v as u64),
+                    scale: field.scale.map(|v| v as u64),
+                    precision: field.precision.map(|v| v as u64),
+                    byte_length: field.byte_length.map(|v| v as u64),
+                    ext_type_name: (!field.ext_col_type_name.is_empty())
+                        .then(|| field.ext_col_type_name.clone()),
+                    fields: column_fields_to_field_metadata(&field.fields),
+                },
+            )
+            .collect()
+    })
 }
 
 fn native_stats_to_proto(
@@ -834,6 +860,44 @@ mod tests {
         assert_eq!(remote.uncompressed_size, 123);
         assert_eq!(remote.compressed_size, 45);
         assert_eq!(remote.headers.get("x-chunk-header").unwrap(), "value");
+    }
+
+    #[test]
+    fn vector_column_metadata_keeps_its_element_type() {
+        let column = |r#type: &str, dimension, fields| NativeColumnMetadata {
+            name: "V".to_owned(),
+            r#type: r#type.to_owned(),
+            precision: None,
+            scale: None,
+            length: None,
+            byte_length: None,
+            nullable: true,
+            dimension,
+            fixed: false,
+            column_src_database: String::new(),
+            column_src_schema: String::new(),
+            column_src_table: String::new(),
+            is_auto_increment: false,
+            ext_col_type_name: String::new(),
+            udt_output_type: String::new(),
+            fields,
+        };
+        for (element, expected) in [
+            ("fixed", crate::query_types::VectorElementType::Int32),
+            ("real", crate::query_types::VectorElementType::Float32),
+        ] {
+            let vector = column("vector", Some(3), vec![column(element, None, Vec::new())]);
+            let RowType::Vector {
+                dimension,
+                element_type,
+                ..
+            } = column_metadata_to_row_type(&vector).unwrap()
+            else {
+                panic!("expected a VECTOR row type");
+            };
+            assert_eq!(dimension, 3);
+            assert_eq!(element_type, expected);
+        }
     }
 
     #[test]
