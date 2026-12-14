@@ -44,7 +44,7 @@ pub(crate) enum SnowflakeFieldType {
         is_semi_structured: bool,
     },
     Number {
-        scale: u32,
+        scale: Option<u32>,
         precision: u32,
     },
     Date,
@@ -135,7 +135,14 @@ impl SnowflakeFieldType {
                 })
             }
             "FIXED" => Ok(Self::Number {
-                scale: get_field_metadata(field, "scale")?,
+                scale: if matches!(field.data_type(), DataType::Decimal128(_, _)) {
+                    field
+                        .metadata()
+                        .get("scale")
+                        .and_then(|scale| scale.parse().ok())
+                } else {
+                    Some(get_field_metadata(field, "scale")?)
+                },
                 precision: get_field_metadata(field, "precision")?,
             }),
             "DATE" => Ok(Self::Date),
@@ -375,7 +382,7 @@ mod tests {
             plan.field_types,
             vec![
                 SnowflakeFieldType::Number {
-                    scale: 0,
+                    scale: Some(0),
                     precision: 38,
                 },
                 SnowflakeFieldType::Varchar {

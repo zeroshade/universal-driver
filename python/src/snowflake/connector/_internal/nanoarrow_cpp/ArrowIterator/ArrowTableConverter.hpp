@@ -31,7 +31,8 @@ class ArrowTableConverter {
    * Sets a Python exception on failure (caller should check
    * py::checkPyError() after the call).
    */
-  void convertIfNeeded(ArrowSchema* columnSchema, ArrowArrayView* columnArray);
+  void convertIfNeeded(ArrowSchema* columnSchema, ArrowArrayView* columnArray,
+                       bool knownFitsInt64 = false);
 
  private:
   void narrowFixedNumberColumnToInt64(ArrowSchema* schema, ArrowArrayView* columnArray);

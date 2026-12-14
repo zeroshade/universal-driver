@@ -10,7 +10,7 @@ use super::Column;
 use super::decode::PyMaterializer;
 use super::numpy::NumpyProvider;
 use crate::arrow::converters::util::{IntColumn, py_none};
-use crate::arrow::fixed_i64::decimal128_fits_i64;
+use crate::arrow::fixed_i64::{decimal128_fits_i64, is_simple_day_time_precision};
 use crate::arrow::plan::SnowflakeFieldType;
 
 // YEAR-MONTH is a signed interval str and DAY-TIME is datetime.timedelta
@@ -182,11 +182,9 @@ pub(super) fn day_time_from_column(
 ) -> PyResult<Column> {
     let values = IntColumn::from_fixed(array, field_type)?;
     if use_numpy {
-        const FIRST_COMPOUND_PRECISION: u32 = 147;
         // Only simple intervals used Int64 on the wire whenever their nanoseconds fit.
         if let IntColumn::Decimal128(array) = &values
-            && !(precision.is_some_and(|p| p < FIRST_COMPOUND_PRECISION)
-                && decimal128_fits_i64(array))
+            && !(is_simple_day_time_precision(precision) && decimal128_fits_i64(array))
         {
             return Ok(Column::IntervalDayTimeNumpyMs(IntervalNumpyColumn {
                 values,

@@ -3,8 +3,11 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <utility>
 
+#include "FixedInt64.hpp"
 #include "Python/Common.hpp"
+#include "SnowflakeType.hpp"
 
 namespace sf {
 
@@ -156,40 +159,46 @@ uintptr_t CArrowStreamTableIterator::getConvertedSchemaPtr() {
 // Stream loading
 // ---------------------------------------------------------------------------
 
-bool CArrowStreamTableIterator::loadNextBatch() {
+bool CArrowStreamTableIterator::readNextBatch() {
   if (m_streamExhausted) return false;
 
-  m_currentArray.reset();
-  m_currentArrayView.reset();
-
-  int returnCode;
   ArrowArrayStream* stream = m_stream.get();
-  {
-    Py_BEGIN_ALLOW_THREADS
-    returnCode = stream->get_next(stream, m_currentArray.get());
-    Py_END_ALLOW_THREADS
-  }
+  do {
+    m_currentArray.reset();
+    int returnCode;
+    {
+      Py_BEGIN_ALLOW_THREADS
+      returnCode = stream->get_next(stream, m_currentArray.get());
+      Py_END_ALLOW_THREADS
+    }
 
-  if (returnCode != NANOARROW_OK) {
-    const char* msg = stream->get_last_error(stream);
-    std::string err = Logger::formatString(
-        "[Snowflake Exception] error getting next batch: %s, error code: %d", msg ? msg : "unknown", returnCode);
-    logger->error(__FILE__, __func__, __LINE__, err.c_str());
-    PyErr_SetString(PyExc_Exception, err.c_str());
+    if (returnCode != NANOARROW_OK) {
+      const char* msg = stream->get_last_error(stream);
+      std::string err = Logger::formatString(
+          "[Snowflake Exception] error getting next batch: %s, error code: %d", msg ? msg : "unknown", returnCode);
+      logger->error(__FILE__, __func__, __LINE__, err.c_str());
+      PyErr_SetString(PyExc_Exception, err.c_str());
+      return false;
+    }
+
+    if (m_currentArray->release == nullptr) {
+      m_streamExhausted = true;
+      return false;
+    }
+  } while (m_currentArray->length == 0);
+  return true;
+}
+
+bool CArrowStreamTableIterator::loadNextBatch() {
+  m_currentArrayView.reset();
+  if (m_nextBufferedBatch < m_bufferedBatches.size()) {
+    m_currentArray.reset(m_bufferedBatches[m_nextBufferedBatch++].get());
+  } else if (!readNextBatch()) {
     return false;
-  }
-
-  if (m_currentArray->release == nullptr) {
-    m_streamExhausted = true;
-    return false;
-  }
-
-  if (m_currentArray->length == 0) {
-    return loadNextBatch();
   }
 
   ArrowError error;
-  returnCode = ArrowArrayViewInitFromSchema(m_currentArrayView.get(), m_schema.get(), &error);
+  int returnCode = ArrowArrayViewInitFromSchema(m_currentArrayView.get(), m_schema.get(), &error);
   if (returnCode != NANOARROW_OK) {
     std::string err = Logger::formatString(
         "[Snowflake Exception] error initializing ArrowArrayView: %s, error code: %d",
@@ -212,6 +221,69 @@ bool CArrowStreamTableIterator::loadNextBatch() {
   return true;
 }
 
+void CArrowStreamTableIterator::prepareCollection() {
+  runTranslatingCxxExceptions([this] {
+    for (int64_t col = 0; col < m_columnCount; ++col) {
+      ArrowSchema* field = m_schema->children[col];
+      if (field->format[0] != 'd') continue;
+
+      ArrowSchemaView view;
+      ArrowError error;
+      int rc = ArrowSchemaViewInit(&view, field, &error);
+      SF_CHECK_ARROW_RC(rc, "[Snowflake Exception] error reading decimal field: %s",
+                       ArrowErrorMessage(&error));
+      if (view.type != NANOARROW_TYPE_DECIMAL128) continue;
+
+      ArrowStringView logical{};
+      ArrowMetadataGetValue(field->metadata, ArrowCharView("logicalType"), &logical);
+      const auto type = SnowflakeType::snowflakeTypeFromString(
+          std::string(logical.data, logical.size_bytes));
+      ArrowStringView parameter{};
+      if (type == SnowflakeType::Type::FIXED) {
+        ArrowMetadataGetValue(field->metadata, ArrowCharView("scale"), &parameter);
+        if (!decimal128ScaleMatches(parameter, view.decimal_scale)) continue;
+      } else if (type == SnowflakeType::Type::INTERVAL_DAY_TIME) {
+        ArrowMetadataGetValue(field->metadata, ArrowCharView("precision"), &parameter);
+        if (!isSimpleDayTimePrecision(parameter)) continue;
+      } else {
+        continue;
+      }
+
+      if (m_decimalWidths.empty()) {
+        m_decimalWidths.resize(m_columnCount, DecimalWidth::CheckBatch);
+      }
+      m_decimalWidths[col] = DecimalWidth::FitsInt64;
+    }
+
+    if (m_decimalWidths.empty()) return;
+
+    // Float64 and duration conversions cannot be undone without losing decimal values.
+    while (readNextBatch()) {
+      if (m_currentArray->n_children != m_columnCount) {
+        PyErr_SetString(PyExc_Exception, "[Snowflake Exception] batch column count does not match stream schema");
+        return;
+      }
+      ArrowError error;
+      int rc = NANOARROW_OK;
+      {
+        Py_BEGIN_ALLOW_THREADS
+        for (int64_t col = 0; col < m_columnCount; ++col) {
+          if (m_decimalWidths[col] != DecimalWidth::FitsInt64) continue;
+          ArrowArrayView column;
+          ArrowArrayViewInitFromType(&column, NANOARROW_TYPE_DECIMAL128);
+          rc = ArrowArrayViewSetArray(&column, m_currentArray->children[col], &error);
+          if (rc != NANOARROW_OK) break;
+          if (!decimal128FitsInt64(&column)) m_decimalWidths[col] = DecimalWidth::Preserve;
+        }
+        Py_END_ALLOW_THREADS
+      }
+      SF_CHECK_ARROW_RC(rc, "[Snowflake Exception] error reading decimal column: %s",
+                       ArrowErrorMessage(&error));
+      m_bufferedBatches.emplace_back(std::move(m_currentArray));
+    }
+  });
+}
+
 // ---------------------------------------------------------------------------
 // convertBatch()
 // ---------------------------------------------------------------------------
@@ -227,8 +299,12 @@ void CArrowStreamTableIterator::convertBatch() {
     Py_BEGIN_ALLOW_THREADS
     runTranslatingCxxExceptions([this] {
       for (int64_t col = 0; col < m_columnCount; col++) {
-        m_converter->convertIfNeeded(m_exportSchema->children[col],
-                                     m_currentArrayView->children[col]);
+        const auto width = m_decimalWidths.empty() ? DecimalWidth::CheckBatch : m_decimalWidths[col];
+        if (width != DecimalWidth::Preserve) {
+          m_converter->convertIfNeeded(m_exportSchema->children[col],
+                                       m_currentArrayView->children[col],
+                                       width == DecimalWidth::FitsInt64);
+        }
       }
     });
     Py_END_ALLOW_THREADS

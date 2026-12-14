@@ -25,6 +25,12 @@ pub fn convert_string_rowset_to_arrow_reader(
     rowset: &[Vec<Option<String>>],
     row_types: &[RowType],
 ) -> Result<Box<dyn RecordBatchReader + Send>, ChunkError> {
+    // A batch of no columns cannot be built from no arrays.
+    if rowset.is_empty() && row_types.is_empty() {
+        let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+        let schema = batch.schema();
+        return Ok(Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema)));
+    }
     let mut builders = new_builders(row_types, rowset.len()).context(ChunkReadSnafu)?;
 
     for row in rowset {
@@ -1110,8 +1116,8 @@ fn push_vector_value(
             elems.len()
         )));
     }
-    // VECTOR(INT) elements are i32 and VECTOR(FLOAT) elements are f32 on the server
-    // side, so these narrowing casts are lossless for conformant server output.
+    // VECTOR(INT) elements are i32 and VECTOR(FLOAT) elements are f32 on the
+    // server side; anything wider is damage, not data to wrap or saturate.
     match values {
         VectorValuesBuilder::Int32(builder) => {
             for elem in elems {
@@ -1120,7 +1126,7 @@ fn push_vector_value(
                         "VECTOR(INT) element must be a JSON integer".to_string(),
                     )
                 })?;
-                builder.append_value(v as i32);
+                builder.append_value(i32::try_from(v).map_err(|_| out_of_range("VECTOR element"))?);
             }
         }
         VectorValuesBuilder::Float32(builder) => {
@@ -1130,7 +1136,11 @@ fn push_vector_value(
                         "VECTOR(FLOAT) element must be a JSON number".to_string(),
                     )
                 })?;
-                builder.append_value(v as f32);
+                let narrowed = v as f32;
+                if narrowed.is_infinite() && v.is_finite() {
+                    return Err(out_of_range("VECTOR element"));
+                }
+                builder.append_value(narrowed);
             }
         }
     }
@@ -1582,6 +1592,48 @@ mod tests {
                 message,
             );
         }
+    }
+
+    #[test]
+    fn vector_elements_outside_their_width_are_rejected() {
+        for (element_type, cell) in [
+            (VectorElementType::Int32, "[4294967297]"),
+            (VectorElementType::Int32, "[-2147483649]"),
+            (VectorElementType::Float32, "[1e100]"),
+        ] {
+            let parser = JsonChunkParser {
+                row_types: vec![RowType::vector("v", true, 1, element_type)],
+            };
+            assert_eq!(
+                parser
+                    .parse_chunk(format!(r#"["{cell}"]"#).into_bytes(), None)
+                    .unwrap_err()
+                    .to_string(),
+                "Invalid argument error: VECTOR element out of range",
+                "{cell}",
+            );
+        }
+        // The widest values, and ordinary f32 rounding, still decode.
+        for (element_type, cell) in [
+            (VectorElementType::Int32, "[2147483647]"),
+            (VectorElementType::Int32, "[-2147483648]"),
+            (VectorElementType::Float32, "[3.4028234e38]"),
+            (VectorElementType::Float32, "[0.1]"),
+        ] {
+            let batches = parse(
+                vec![RowType::vector("v", true, 1, element_type)],
+                format!(r#"["{cell}"]"#).as_bytes(),
+            );
+            assert_eq!(batches[0].num_rows(), 1, "{cell}");
+        }
+    }
+
+    #[test]
+    fn inline_rowset_with_no_rows_and_no_columns_is_an_empty_batch() {
+        let mut reader = convert_string_rowset_to_arrow_reader(&[], &[]).unwrap();
+        assert!(reader.schema().fields().is_empty());
+        assert_eq!(reader.next().unwrap().unwrap().num_rows(), 0);
+        assert!(reader.next().is_none());
     }
 
     #[test]

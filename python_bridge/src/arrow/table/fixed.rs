@@ -7,17 +7,20 @@ use snafu::ResultExt;
 use super::int_values;
 use super::utils;
 use crate::arrow::error::{ColumnConvertSnafu, InvalidMetadataSnafu, PlanError};
-use crate::arrow::fixed_i64::decimal128_fits_i64;
+use crate::arrow::fixed_i64::{decimal128_fits_i64, decimal128_scale_matches};
 use crate::arrow::scaled_f64::scaled_f64;
 
 pub(super) fn convert(
     field: &FieldRef,
     column: ArrayRef,
     number_to_decimal: bool,
+    known_fits_i64: bool,
 ) -> Result<(FieldRef, ArrayRef), PlanError> {
-    let scale = utils::scale_or(field, 0)?;
+    let Some(scale) = conversion_scale(field)? else {
+        return Ok((Arc::clone(field), column));
+    };
     let decimal = column.as_any().downcast_ref::<Decimal128Array>();
-    if decimal.is_some_and(|array| !decimal128_fits_i64(array)) {
+    if !known_fits_i64 && decimal.is_some_and(|array| !decimal128_fits_i64(array)) {
         return Ok((Arc::clone(field), column));
     }
 
@@ -60,7 +63,26 @@ pub(super) fn empty_field(
     field: &FieldRef,
     number_to_decimal: bool,
 ) -> Result<FieldRef, PlanError> {
-    integer_output_field(field, utils::scale_or(field, 0)?, number_to_decimal)
+    match conversion_scale(field)? {
+        Some(scale) => integer_output_field(field, scale, number_to_decimal),
+        None => Ok(Arc::clone(field)),
+    }
+}
+
+pub(super) fn conversion_scale(field: &Field) -> Result<Option<i32>, PlanError> {
+    if let DataType::Decimal128(_, physical_scale) = *field.data_type() {
+        // Metadata is required to use the integer path without reinterpreting the mantissa.
+        return Ok(decimal_scale(field, physical_scale));
+    }
+    utils::scale_or(field, 0).map(Some)
+}
+
+pub(super) fn decimal_scale(field: &Field, physical_scale: i8) -> Option<i32> {
+    let logical_scale = field
+        .metadata()
+        .get("scale")
+        .and_then(|scale| scale.parse().ok());
+    decimal128_scale_matches(logical_scale, physical_scale).then_some(i32::from(physical_scale))
 }
 
 fn integer_output_field(

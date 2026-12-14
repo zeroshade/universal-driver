@@ -178,7 +178,7 @@ impl From<&RowsetData> for ChunkData {
             },
             RowsetData::Upload(_)
             | RowsetData::Download(_)
-            | RowsetData::MissingRowtype
+            | RowsetData::Incomplete
             | RowsetData::NoData => ChunkData {
                 format: ChunkFormatKind::ArrowIpc,
                 inline: InlineData::None,
@@ -734,7 +734,7 @@ impl DatabaseDriverV1 {
             })?;
         let result_set = rs_ptr.lock().await;
 
-        if matches!(result_set.data, RowsetData::MissingRowtype) {
+        if matches!(result_set.data, RowsetData::Incomplete) {
             return super::query::missing_rowtype().context(QueryResponseProcessSnafu);
         }
         let chunk_data = (&result_set.data).into();
@@ -816,13 +816,15 @@ impl DatabaseDriverV1 {
 
         let chunk_base64 = BASE64.encode(&buf);
         let data = RowsetData::ArrowSingleChunk { chunk_base64 };
-        Ok(self.register_rowset(data, Vec::new(), http_client))
+        let rows = i64::try_from(batch.num_rows()).ok();
+        Ok(self.register_rowset(data, Vec::new(), rows, http_client))
     }
 
     pub(crate) fn register_rowset(
         &self,
         data: RowsetData,
         columns: Vec<ColumnMetadata>,
+        payload_rows: Option<i64>,
         http_client: reqwest::Client,
     ) -> ResultSetInfo {
         let descriptor = ResultSetDescriptor {
@@ -830,7 +832,7 @@ impl DatabaseDriverV1 {
             columns,
             rows_affected: Some(-1),
             row_count: None,
-            payload_rows: None,
+            payload_rows,
             statement_type_id: None,
             sql_state: None,
             stats: None,

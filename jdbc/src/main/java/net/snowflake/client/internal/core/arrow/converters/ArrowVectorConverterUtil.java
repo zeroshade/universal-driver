@@ -28,7 +28,16 @@ public final class ArrowVectorConverterUtil {
       return false;
     }
     if (logicalType == SnowflakeType.FIXED) {
-      return true;
+      // The Int64 converters interpret the unscaled value using the metadata scale.
+      String scale = field.getMetadata().get("scale");
+      if (scale == null) {
+        return false;
+      }
+      try {
+        return Integer.parseInt(scale) == field.getScale();
+      } catch (NumberFormatException e) {
+        return false;
+      }
     }
     if (logicalType == SnowflakeType.INTERVAL_DAY_TIME) {
       // The metadata precision distinguishes simple intervals from intentionally wide compounds.

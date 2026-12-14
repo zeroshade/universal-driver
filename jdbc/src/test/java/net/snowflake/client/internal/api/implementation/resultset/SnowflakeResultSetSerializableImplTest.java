@@ -35,6 +35,8 @@ import net.snowflake.client.internal.unicore.protobuf_gen.DatabaseDriverV1.Remot
 import net.snowflake.client.internal.unicore.protobuf_gen.DatabaseDriverV1.ResultChunk;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class SnowflakeResultSetSerializableImplTest {
 
@@ -166,6 +168,25 @@ class SnowflakeResultSetSerializableImplTest {
     assertEquals(5, restored.getRowCount());
     assertEquals(14, restored.getCompressedDataSizeInBytes());
     assertEquals(24, restored.getUncompressedDataSizeInBytes());
+  }
+
+  @ParameterizedTest
+  @CsvSource({", 7, -1", "0, 0, 0", "2147483647, 1, 2147483648"})
+  void shouldPreserveDistributedRowCountThroughSerialization(
+      Integer inlineRows, int remoteRows, long expectedRows) throws Exception {
+    ResultChunk.Builder inline = ResultChunk.newBuilder().setInline("Zm9v");
+    if (inlineRows != null) {
+      inline.setRowCount(inlineRows);
+    }
+    SnowflakeResultSetSerializableImpl serializable =
+        new SnowflakeResultSetSerializableImpl(
+            mockCoreApi,
+            QUERY_ID,
+            Arrays.asList(inline.build(), remoteChunk(remoteRows, 10, 20)),
+            Collections.emptyList(),
+            NO_PARAMS);
+
+    assertEquals(expectedRows, deserialize(serialize(serializable)).getRowCount());
   }
 
   @Test

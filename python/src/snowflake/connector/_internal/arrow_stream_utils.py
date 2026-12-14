@@ -246,7 +246,7 @@ def collect_arrow_table(
     When *columns_metadata* is provided the empty-table schema is normalized via
     :func:`normalize_empty_schema`.
     """
-    batches = list(table_iterator)
+    batches = table_iterator.collect_batches()
     if batches:
         return pyarrow.Table.from_batches(batches)
 

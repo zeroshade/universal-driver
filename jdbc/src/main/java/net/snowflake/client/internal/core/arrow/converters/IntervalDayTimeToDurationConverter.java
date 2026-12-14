@@ -1,16 +1,13 @@
 package net.snowflake.client.internal.core.arrow.converters;
 
 import java.time.Duration;
-import net.snowflake.client.api.exception.ErrorCode;
 import net.snowflake.client.api.resultset.SnowflakeType;
-import net.snowflake.client.internal.api.implementation.exception.SFSQLException;
 import net.snowflake.client.internal.core.arrow.vector.Column;
 
 /** Converts a signed, long-sized interval in nanoseconds to a {@link Duration}. */
 public class IntervalDayTimeToDurationConverter extends AbstractArrowVectorConverter {
 
   private final Column vector;
-  private static final long NANOS_IN_SECOND = 1_000_000_000;
 
   public IntervalDayTimeToDurationConverter(
       Column vector, int columnIndex, DataConversionContext context) {
@@ -23,23 +20,7 @@ public class IntervalDayTimeToDurationConverter extends AbstractArrowVectorConve
     if (isNull(index)) {
       return null;
     }
-    long numNanos = vector.getUnscaledLong(index);
-    try {
-      int sign = Long.signum(numNanos);
-      numNanos = Math.abs(numNanos);
-      // Duration.ofSeconds() with a negative second value overflows, so identify the sign of
-      // numNanos first and apply Duration.negated() accordingly.
-      Duration duration =
-          Duration.ofSeconds(numNanos / NANOS_IN_SECOND, numNanos % NANOS_IN_SECOND);
-      if (sign >= 0) {
-        return duration;
-      } else {
-        return duration.negated();
-      }
-    } catch (ArithmeticException e) {
-      throw SFSQLException.fromErrorCode(
-          ErrorCode.INVALID_VALUE_CONVERT, logicalTypeStr, "Duration", numNanos);
-    }
+    return Duration.ofNanos(vector.getUnscaledLong(index));
   }
 
   @Override

@@ -14,6 +14,8 @@ import net.snowflake.client.internal.core.arrow.TestHelper;
 import net.snowflake.client.internal.core.arrow.vector.Column;
 import net.snowflake.client.internal.core.arrow.vector.ColumnBuilder;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Unit tests for long-sized day-time interval conversion. */
 public class IntervalDayTimeToDurationConverterTest extends BaseConverterTest {
@@ -59,8 +61,6 @@ public class IntervalDayTimeToDurationConverterTest extends BaseConverterTest {
 
   @Test
   public void shouldConvertNegativeIntervalToDuration() throws Exception {
-    // Snowflake stores negative intervals as negative total-nanos; the converter must round-trip
-    // to a negative Duration (it negates a positive Duration to avoid Duration.ofSeconds overflow).
     long totalNanos = -(90L * NANOS_IN_SECOND + 250_000_000L); // -1 min 30.25 s
     Column vector = createVector(totalNanos);
     try {
@@ -136,27 +136,30 @@ public class IntervalDayTimeToDurationConverterTest extends BaseConverterTest {
     }
   }
 
-  @Test
-  void shouldConvertLongSizedSimpleIntervalDecimalsLikeInt64() {
+  @ParameterizedTest
+  @ValueSource(longs = {Long.MIN_VALUE, Long.MAX_VALUE, -125_000_000L, -1_125_000_000L})
+  void shouldConvertLongSizedSimpleIntervalDecimalsLikeInt64(long nanos) {
     Map<String, String> meta = intervalFieldMeta();
     meta.put("precision", "9");
     meta.put("scale", "9");
     try (Column ints = ColumnBuilder.of("c", Column.PhysicalKind.INT64, meta);
         Column decimals = ColumnBuilder.decimal("c", 38, 0, meta)) {
-      long nanos = -1_125_000_000L;
       ColumnBuilder.set(ints, 0, nanos);
       ColumnBuilder.set(decimals, 0, BigDecimal.valueOf(nanos));
       ColumnBuilder.setNull(ints, 1);
       ColumnBuilder.setNull(decimals, 1);
 
-      ArrowVectorConverter expected = ArrowVectorConverterUtil.initConverter(ints, this, 0);
-      ArrowVectorConverter actual = ArrowVectorConverterUtil.initConverter(decimals, this, 0);
-      for (int i = 0; i < 2; i++) {
-        assertEquals(expected.toObject(i), actual.toObject(i));
-        assertEquals(expected.toString(i), actual.toString(i));
-        assertEquals(expected.toDuration(i), actual.toDuration(i));
+      Duration expected = Duration.ofNanos(nanos);
+      for (Column column : new Column[] {ints, decimals}) {
+        ArrowVectorConverter converter = ArrowVectorConverterUtil.initConverter(column, this, 0);
+        assertEquals(expected, converter.toDuration(0));
+        assertEquals(expected, converter.toObject(0));
+        assertEquals(expected.toString(), converter.toString(0));
+        assertNull(converter.toDuration(1));
+        assertNull(converter.toObject(1));
+        assertNull(converter.toString(1));
+        TestHelper.assertSFException(invalidConversionErrorCode, () -> converter.toLong(0));
       }
-      TestHelper.assertSFException(invalidConversionErrorCode, () -> actual.toLong(0));
     }
   }
 

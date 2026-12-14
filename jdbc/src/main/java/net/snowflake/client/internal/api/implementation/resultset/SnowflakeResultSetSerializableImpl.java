@@ -138,7 +138,15 @@ class SnowflakeResultSetSerializableImpl implements SnowflakeResultSetSerializab
 
   @Override
   public long getRowCount() {
-    return chunks.stream().mapToInt(ResultChunk::getRowCount).sum();
+    long rowCount = 0;
+    for (ResultChunk chunk : chunks) {
+      if (!chunk.hasRowCount()) {
+        // A partial total could make the result set report the wrong last row.
+        return -1;
+      }
+      rowCount += chunk.getRowCount();
+    }
+    return rowCount;
   }
 
   @Override

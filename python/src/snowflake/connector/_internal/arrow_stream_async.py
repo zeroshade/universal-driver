@@ -245,8 +245,7 @@ async def collect_arrow_table_async(
 ) -> Table | None:
     """Async wrapper for :func:`collect_arrow_table`.
 
-    Draining *table_iterator* into a single Arrow table runs every blocking
-    ``next()`` plus the final ``Table.from_batches`` on a worker thread.
+    Draining *table_iterator* and assembling the table runs on a worker thread.
     """
     return await asyncio.to_thread(
         collect_arrow_table,

@@ -1809,7 +1809,8 @@ class TestFetchArrowAll:
         self.pa.Table.from_batches.return_value = mock_table
         cursor._result_set = MagicMock(get_arrow_stream_ptr=MagicMock(return_value=42))
 
-        with patch("snowflake.connector.cursor._base.create_table_iterator", return_value=iter([batch1, batch2])):
+        iterator = MagicMock(collect_batches=MagicMock(return_value=[batch1, batch2]))
+        with patch("snowflake.connector.cursor._base.create_table_iterator", return_value=iterator):
             result = cursor.fetch_arrow_all()
 
         assert result is mock_table
@@ -1817,7 +1818,7 @@ class TestFetchArrowAll:
 
     def test_returns_none_for_empty_stream(self, cursor):
         mock_iterator = MagicMock()
-        mock_iterator.__iter__ = MagicMock(return_value=iter([]))
+        mock_iterator.collect_batches.return_value = []
         cursor._result_set = MagicMock(get_arrow_stream_ptr=MagicMock(return_value=42))
 
         with patch("snowflake.connector.cursor._base.create_table_iterator", return_value=mock_iterator):
@@ -1831,7 +1832,7 @@ class TestFetchArrowAll:
         mock_schema.empty_table.return_value = mock_empty_table
 
         mock_iterator = MagicMock()
-        mock_iterator.__iter__ = MagicMock(return_value=iter([]))
+        mock_iterator.collect_batches.return_value = []
         mock_iterator.get_converted_schema.return_value = mock_schema
         cursor._result_set = MagicMock(get_arrow_stream_ptr=MagicMock(return_value=42))
 
@@ -1845,7 +1846,8 @@ class TestFetchArrowAll:
     def test_returns_none_without_force_return_table(self, cursor):
         cursor._result_set = MagicMock(get_arrow_stream_ptr=MagicMock(return_value=42))
 
-        with patch("snowflake.connector.cursor._base.create_table_iterator", return_value=iter([])):
+        iterator = MagicMock(collect_batches=MagicMock(return_value=[]))
+        with patch("snowflake.connector.cursor._base.create_table_iterator", return_value=iterator):
             result = cursor.fetch_arrow_all(force_return_table=False)
 
         assert result is None
@@ -1853,7 +1855,8 @@ class TestFetchArrowAll:
     def test_passes_force_microsecond_precision(self, cursor, mock_connection):
         cursor._result_set = MagicMock(get_arrow_stream_ptr=MagicMock(return_value=42))
 
-        with patch("snowflake.connector.cursor._base.create_table_iterator", return_value=iter([])) as mock_get:
+        iterator = MagicMock(collect_batches=MagicMock(return_value=[]))
+        with patch("snowflake.connector.cursor._base.create_table_iterator", return_value=iterator) as mock_get:
             cursor.fetch_arrow_all(force_microsecond_precision=True)
 
         mock_get.assert_called_once_with(

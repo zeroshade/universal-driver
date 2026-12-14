@@ -22,7 +22,8 @@ ArrowTableConverter::ArrowTableConverter(bool number_to_decimal, bool force_micr
 // ---------------------------------------------------------------------------
 
 void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
-                                          ArrowArrayView* columnArray) {
+                                          ArrowArrayView* columnArray,
+                                          bool knownFitsInt64) {
   ArrowSchemaView columnSchemaView;
   ArrowError error;
   int returnCode;
@@ -47,6 +48,7 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
 
   switch (st) {
     case SnowflakeType::Type::FIXED: {
+      const bool isDecimal = columnSchemaView.type == NANOARROW_TYPE_DECIMAL128;
       int scale = 0;
       ArrowStringView scaleString = ArrowCharView(nullptr);
       if (metadata != nullptr) {
@@ -56,12 +58,16 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
                           "[Snowflake Exception] error getting 'scale' "
                           "from Arrow metadata, error code: %d",
                           returnCode);
+      }
+      if (isDecimal) {
+        scale = columnSchemaView.decimal_scale;
+        if (!decimal128ScaleMatches(scaleString, scale) ||
+            (!knownFitsInt64 && !decimal128FitsInt64(columnArray))) {
+          break;
+        }
+      } else if (metadata != nullptr) {
         scale = std::stoi(
             std::string(scaleString.data, scaleString.size_bytes));
-      }
-      const bool isDecimal = columnSchemaView.type == NANOARROW_TYPE_DECIMAL128;
-      if (isDecimal && !decimal128FitsInt64(columnArray)) {
-        break;
       }
       if (scale > 0) {
         convertScaledFixedNumberColumn_nanoarrow(&columnSchemaView,

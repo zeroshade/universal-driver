@@ -670,26 +670,25 @@ impl Data {
                 }
             },
             Some("json") => match (self.rowset, self.row_type, chunk_download_data) {
-                // Remote chunks stand on their own: an absent inline rowset is
-                // an empty one, not an empty result.
-                (rowset, Some(rowtype), Some(chunk_download_data))
-                    if rowset.is_some() || !chunk_download_data.is_empty() =>
-                {
+                (Some(rowset), Some(rowtype), Some(chunk_download_data)) => {
                     RowsetData::JsonMultiChunk {
-                        rowset: rowset.unwrap_or_default(),
+                        rowset,
                         rowtype,
                         chunk_download_data,
                     }
                 }
                 (Some(rowset), Some(rowtype), None) => RowsetData::JsonRowset { rowset, rowtype },
-                (rowset, None, chunk_download_data)
+                // Rows without a rowtype cannot be decoded, and remote chunks
+                // without the inline rowset that always precedes them mean the
+                // response was cut short.
+                (rowset, _, chunk_download_data)
                     if rowset.as_ref().is_some_and(|rows| !rows.is_empty())
                         || chunk_download_data
                             .as_ref()
                             .is_some_and(|chunks| !chunks.is_empty()) =>
                 {
-                    tracing::error!("JSON result has rows but no rowtype");
-                    RowsetData::MissingRowtype
+                    tracing::error!("JSON result has rows but no rowtype or no inline rowset");
+                    RowsetData::Incomplete
                 }
                 _ => {
                     tracing::error!("Rowset and/or rowtype are missing for JSON result format");
@@ -917,9 +916,10 @@ pub enum RowsetData {
     Upload(Vec<crate::file_manager::UploadResult>),
     /// GET (DOWNLOAD) result: file transfer already executed, results stored.
     Download(Vec<crate::file_manager::DownloadResult>),
-    /// A JSON result with inline rows or remote chunks and no column metadata
-    /// to decode them with. Reading it is an error, unlike `NoData`.
-    MissingRowtype,
+    /// A JSON result with inline rows or remote chunks that lacks the rowtype
+    /// to decode them with, or has remote chunks and no inline rowset. Reading
+    /// it is an error, unlike `NoData`.
+    Incomplete,
     NoData,
 }
 
@@ -1606,13 +1606,17 @@ mod tests {
             );
             let response: Response = serde_json::from_str(&json).unwrap();
             assert!(
-                matches!(response.data.into_rowset_data(), RowsetData::MissingRowtype),
+                matches!(response.data.into_rowset_data(), RowsetData::Incomplete),
                 "{payload}",
             );
         }
-        // Remote chunks with a rowtype are a result whether or not an inline
-        // rowset came with them.
-        for rowset in ["", r#""rowset": null,"#] {
+        // Remote chunks whose inline rowset is absent are not an empty result
+        // either; with an empty inline rowset they are an ordinary one.
+        for (rowset, complete) in [
+            ("", false),
+            (r#""rowset": null,"#, false),
+            (r#""rowset": [],"#, true),
+        ] {
             let json = format!(
                 r#"{{"data": {{"queryResultFormat": "json", {rowset}
                     "rowtype": [{{"name": "C", "type": "text", "nullable": true}}],
@@ -1620,16 +1624,12 @@ mod tests {
                 }}, "success": true}}"#
             );
             let response: Response = serde_json::from_str(&json).unwrap();
-            let RowsetData::JsonMultiChunk {
-                rowset,
-                chunk_download_data,
-                ..
-            } = response.data.into_rowset_data()
-            else {
-                panic!("expected remote chunks: {json}");
-            };
-            assert!(rowset.is_empty());
-            assert_eq!(chunk_download_data.len(), 1);
+            let data = response.data.into_rowset_data();
+            if complete {
+                assert!(matches!(data, RowsetData::JsonMultiChunk { .. }), "{json}");
+            } else {
+                assert!(matches!(data, RowsetData::Incomplete), "{json}");
+            }
         }
         // Nothing to decode, so nothing is lost.
         let json = r#"{"data": {"queryResultFormat": "json", "rowset": []}, "success": true}"#;

@@ -847,7 +847,7 @@ async fn read_query_rowset(
             )
             .await
         }
-        RowsetData::MissingRowtype => MissingRowsetOrRowtypeSnafu.fail(),
+        RowsetData::Incomplete => MissingRowsetOrRowtypeSnafu.fail(),
         RowsetData::NoData => Ok(OpenedBatches::Reader(empty_reader())),
     }
 }
@@ -1519,7 +1519,7 @@ mod tests {
     #[tokio::test]
     async fn reading_rows_without_a_rowtype_is_an_error() {
         let result = read_query_rowset(
-            RowsetData::MissingRowtype,
+            RowsetData::Incomplete,
             Client::new(),
             &PrefetchConfig::default(),
             None,

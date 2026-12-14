@@ -190,6 +190,25 @@ public class SchemaStateTest {
     }
   }
 
+  @ParameterizedTest
+  @CsvSource({"2, 1, 12.34", "2, , 12.34", "0, , 1234", "2, invalid, 12.34"})
+  void shouldUsePhysicalDecimalConversionWithoutMatchingFixedScaleMetadata(
+      int physicalScale, String logicalScale, String value) {
+    Map<String, String> meta = new HashMap<>();
+    meta.put("logicalType", "FIXED");
+    if (logicalScale != null) {
+      meta.put("scale", logicalScale);
+    }
+    try (ColumnBatch root = ColumnBatch.of(ColumnBuilder.decimal("c", 38, physicalScale, meta))) {
+      BigDecimal expected = new BigDecimal(value);
+      ColumnBuilder.set(root.column(0), 0, expected);
+
+      ArrowVectorConverter converter = new SchemaState(root).getConverter(1, root);
+      assertEquals(expected, converter.toObject(0));
+      assertEquals(value, converter.toString(0));
+    }
+  }
+
   @Test
   public void shouldMapIpAddressToOtherType() throws Exception {
     Map<String, String> metadata = new HashMap<>();

@@ -413,7 +413,7 @@ class TestToArrowEmptyResult:
 
         batch = _make_batch(description=[SimpleNamespace(name="TS", type_code=TIMESTAMP_LTZ)])
         iterator = MagicMock()
-        iterator.__iter__ = MagicMock(return_value=iter([]))
+        iterator.collect_batches.return_value = []
         iterator.get_converted_schema.return_value = pa.schema([pa.field("TS", pa.timestamp("ns", tz="UTC"))])
         with (
             patch.object(batch, "_fetch_arrow_stream_ptr", return_value=0),

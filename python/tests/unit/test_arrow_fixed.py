@@ -7,8 +7,14 @@ from decimal import Decimal
 
 import pytest
 
+from snowflake.connector._core import sf_core_python
 from snowflake.connector._internal.arrow_context import ArrowConverterContext
 from snowflake.connector._internal.arrow_stream_iterator import ArrowStreamIterator, ArrowStreamTableIterator
+from snowflake.connector._internal.arrow_stream_utils import (
+    collect_arrow_table,
+    create_row_iterator,
+    create_table_iterator,
+)
 from tests.helpers.arrow_stream import ArrowArrayStream
 
 
@@ -25,9 +31,9 @@ def _scaled(value: int, scale: int) -> Decimal:
     return Decimal(f"{value}e-{scale}")
 
 
-def _fixed_batch(values: list[int | None], scale: int, *, decimal: bool) -> pa.RecordBatch:
-    data_type = pa.decimal128(20, scale) if decimal else pa.int64()
-    field = pa.field("n", data_type, metadata={"logicalType": "FIXED", "precision": "20", "scale": str(scale)})
+def _fixed_batch(values: list[int | None], scale: int, *, decimal: bool, precision: int = 20) -> pa.RecordBatch:
+    data_type = pa.decimal128(precision, scale) if decimal else pa.int64()
+    field = pa.field("n", data_type, metadata={"logicalType": "FIXED", "precision": str(precision), "scale": str(scale)})
     data = [_scaled(n, scale) if n is not None else None for n in values] if decimal else values
     return pa.record_batch([pa.array(data, type=data_type)], schema=pa.schema([field]))
 
@@ -78,13 +84,19 @@ def test_cython_fixed_in_range_rows_match_int64(scale, use_numpy):
 def test_cython_fixed_in_range_table_matches_int64(scale, number_to_decimal, values):
     integer = _export_batches(_fixed_batch(values, scale, decimal=False))
     decimal = _export_batches(_fixed_batch([INT64_MAX + 1, *values], scale, decimal=True).slice(1))
-    expected = _table_iterator(integer, number_to_decimal)
-    actual = _table_iterator(decimal, number_to_decimal)
     if values:
-        assert next(actual).equals(next(expected), check_metadata=True)
+        (expected,) = _table_iterator(integer, number_to_decimal)
+        (actual,) = _table_iterator(decimal, number_to_decimal)
+        assert actual.equals(expected, check_metadata=True)
     else:
-        assert list(actual) == []
-        assert actual.get_converted_schema().equals(expected.get_converted_schema(), check_metadata=True)
+        actual = _table_iterator(decimal, number_to_decimal)
+        try:
+            assert list(actual) == []
+            assert actual.get_converted_schema().equals(
+                _table_iterator(integer, number_to_decimal).get_converted_schema(), check_metadata=True
+            )
+        finally:
+            del actual
 
 
 @pytest.mark.parametrize("scale", [0, 5])
@@ -155,12 +167,100 @@ def test_cython_decimal_interval_table_keeps_duration_ns(precision, wide):
     nanos = [INT64_MAX, None, -1, 1_234_567]
     expected = [*nanos, WIDE_INTERVAL_NS - 2**64] if wide else nanos
     decimal = _interval_batch([*nanos, WIDE_INTERVAL_NS] if wide else nanos, precision, decimal=True)
-    (actual,) = _table_iterator(_export_batches(decimal), number_to_decimal=False)
+    decimal_stream = _export_batches(decimal)
+    (actual,) = _table_iterator(decimal_stream, number_to_decimal=False)
 
     assert actual.column(0).type == pa.duration("ns")
     assert actual.column(0).cast(pa.int64()).to_pylist() == expected
 
     if precision == SIMPLE_INTERVAL_PRECISION and not wide:
         integer = _interval_batch(nanos, precision, decimal=False)
-        (integer_table,) = _table_iterator(_export_batches(integer), number_to_decimal=False)
+        integer_stream = _export_batches(integer)
+        (integer_table,) = _table_iterator(integer_stream, number_to_decimal=False)
         assert actual.equals(integer_table, check_metadata=True)
+
+
+@pytest.fixture(params=[False, True], ids=["cython", "native"])
+def use_core_arrow(request):
+    if request.param and not sf_core_python.native_arrow_enabled():
+        pytest.skip("native Arrow extension is unavailable")
+    return request.param
+
+
+@pytest.mark.parametrize("wide_first", [False, True], ids=["narrow-first", "wide-first"])
+@pytest.mark.parametrize("scale, number_to_decimal", [(0, False), (5, False), (5, True)])
+def test_collect_fixed_keeps_exact_decimals_in_mixed_width_column(use_core_arrow, wide_first, scale, number_to_decimal):
+    small = _fixed_batch([1 if scale == 0 else INT64_MAX, None], scale, decimal=True, precision=38)
+    wide = _fixed_batch([INT64_MAX + 1], scale, decimal=True, precision=38)
+    mixed = [wide, small] if wide_first else [small, wide]
+    always_small = _fixed_batch([1, 2], 0, decimal=True, precision=38)
+    batches = [
+        pa.RecordBatch.from_arrays(
+            [batch.column(0), always_small.column(0).slice(0, batch.num_rows)],
+            schema=pa.schema([batch.schema.field(0), always_small.schema.field(0).with_name("small")]),
+        )
+        for batch in mixed
+    ]
+    stream = _export_batches(*batches)
+
+    table = collect_arrow_table(
+        create_table_iterator(
+            ctypes.addressof(stream),
+            context=ArrowConverterContext(),
+            number_to_decimal=number_to_decimal,
+            use_core_arrow=use_core_arrow,
+        )
+    )
+
+    assert table.schema.field(0).equals(wide.schema.field(0), check_metadata=True)
+    assert table.column(0).to_pylist() == [value for batch in mixed for value in batch.column(0).to_pylist()]
+    assert table.column(1).type == pa.int64()
+    assert table.column(1).to_pylist() == ([1, 1, 2] if wide_first else [1, 2, 1])
+
+
+@pytest.mark.parametrize("wide_first", [False, True], ids=["narrow-first", "wide-first"])
+def test_collect_simple_intervals_preserves_wide_nanoseconds(use_core_arrow, wide_first):
+    small = _interval_batch([None, -1], SIMPLE_INTERVAL_PRECISION, decimal=True)
+    wide = _interval_batch([WIDE_INTERVAL_NS], SIMPLE_INTERVAL_PRECISION, decimal=True)
+    batches = [wide, small] if wide_first else [small, wide]
+    stream = _export_batches(*batches)
+
+    table = collect_arrow_table(
+        create_table_iterator(ctypes.addressof(stream), context=ArrowConverterContext(), use_core_arrow=use_core_arrow)
+    )
+
+    assert table.equals(pa.Table.from_batches(batches), check_metadata=True)
+
+
+@pytest.mark.parametrize("metadata_scale", [None, b"0", b"5"], ids=["missing", "zero", "nonzero"])
+@pytest.mark.parametrize("use_numpy", [False, True])
+def test_fixed_with_untrustworthy_metadata_scale_uses_arrow_decimal(use_core_arrow, metadata_scale, use_numpy):
+    if use_numpy:
+        pytest.importorskip("numpy")
+    batch = _fixed_batch([1234, None], 2, decimal=True)
+    field = batch.schema.field(0)
+    metadata = field.metadata
+    if metadata_scale is None:
+        del metadata[b"scale"]
+    else:
+        metadata[b"scale"] = metadata_scale
+    batch = pa.RecordBatch.from_arrays([batch.column(0)], schema=pa.schema([field.with_metadata(metadata)]))
+    context = ArrowConverterContext()
+    row_stream = _export_batches(batch)
+    table_stream = _export_batches(batch)
+    empty_stream = _export_batches(batch.slice(0, 0))
+
+    rows = list(
+        create_row_iterator(
+            ctypes.addressof(row_stream), context=context, use_numpy=use_numpy, use_core_arrow=use_core_arrow
+        )
+    )
+    (converted,) = create_table_iterator(ctypes.addressof(table_stream), context=context, use_core_arrow=use_core_arrow)
+    empty_schema = create_table_iterator(
+        ctypes.addressof(empty_stream), context=context, use_core_arrow=use_core_arrow
+    ).get_converted_schema()
+
+    assert rows == [(Decimal("12.34"),), (None,)]
+    assert type(rows[0][0]) is Decimal
+    assert converted.equals(batch, check_metadata=True)
+    assert empty_schema.equals(batch.schema, check_metadata=True)

@@ -227,6 +227,9 @@ class OffloadedTableIterator(_OffloadedIterator):
             raise StopIteration
         return batch
 
+    def collect_batches(self) -> list[Any]:
+        return self._offload(self._iterator.collect_batches)
+
     def get_converted_schema(self) -> Any:
         return self._iterator.get_converted_schema()
 

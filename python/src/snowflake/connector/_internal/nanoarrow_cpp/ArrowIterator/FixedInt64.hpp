@@ -5,6 +5,33 @@
 
 namespace sf {
 
+inline bool decimal128ScaleMatches(ArrowStringView logical, int physical) {
+  if (physical < 0 || logical.size_bytes == 0) return false;
+  const int64_t start = logical.data[0] == '+' ? 1 : 0;
+  if (start == logical.size_bytes) return false;
+  int64_t scale = 0;
+  for (int64_t i = start; i < logical.size_bytes; ++i) {
+    const char digit = logical.data[i];
+    if (digit < '0' || digit > '9') return false;
+    scale = scale * 10 + (digit - '0');
+    if (scale > physical) return false;
+  }
+  return scale == physical;
+}
+
+inline bool isSimpleDayTimePrecision(ArrowStringView precision) {
+  constexpr unsigned int firstCompoundPrecision = 147;
+  if (precision.size_bytes == 0) return false;
+  unsigned int value = 0;
+  for (int64_t i = 0; i < precision.size_bytes; ++i) {
+    const char digit = precision.data[i];
+    if (digit < '0' || digit > '9') return false;
+    value = value * 10 + (digit - '0');
+    if (value >= firstCompoundPrecision) return false;
+  }
+  return true;
+}
+
 inline bool decimal128FitsInt64(ArrowArrayView* array) {
   ArrowDecimal value;
   ArrowDecimalInit(&value, 128, 0, 0);

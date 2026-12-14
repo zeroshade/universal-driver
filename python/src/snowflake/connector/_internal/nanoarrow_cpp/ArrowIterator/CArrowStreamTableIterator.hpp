@@ -2,6 +2,7 @@
 #define PC_CARROWSTREAMTABLEITERATOR_HPP
 
 #include <memory>
+#include <vector>
 
 #include "ArrowTableConverter.hpp"
 #include "CArrowIterator.hpp"
@@ -61,6 +62,9 @@ class CArrowStreamTableIterator {
    */
   ReturnVal next();
 
+  /** Resolve decimal widths for all remaining batches before any lossy conversion. */
+  void prepareCollection();
+
   /**
    * Raw pointer (as uintptr_t) to the converted ArrowArray for the
    * current batch.  Valid only immediately after next() returns Py_True.
@@ -103,6 +107,7 @@ class CArrowStreamTableIterator {
    * @return true if a batch was loaded; false if exhausted or error
    */
   bool loadNextBatch();
+  bool readNextBatch();
 
   /**
    * Apply Snowflake type conversions to the current batch via
@@ -142,6 +147,11 @@ class CArrowStreamTableIterator {
   /** Deep copy of m_schema used by getStreamSchemaPtr().  Separate from
    *  m_exportSchema so it can be produced independently of batch iteration. */
   nanoarrow::UniqueSchema m_streamSchemaExport;
+
+  enum class DecimalWidth { CheckBatch, FitsInt64, Preserve };
+  std::vector<DecimalWidth> m_decimalWidths;
+  std::vector<nanoarrow::UniqueArray> m_bufferedBatches;
+  std::size_t m_nextBufferedBatch = 0;
 
   /** Set to true once stream->get_next() returns an empty release sentinel. */
   bool m_streamExhausted = false;

@@ -26,19 +26,6 @@
 
 namespace sf {
 
-static bool isSimpleDayTimePrecision(ArrowStringView precision) {
-  constexpr unsigned int firstCompoundPrecision = 147;
-  if (precision.size_bytes == 0) return false;
-  unsigned int value = 0;
-  for (int64_t i = 0; i < precision.size_bytes; ++i) {
-    const char digit = precision.data[i];
-    if (digit < '0' || digit > '9') return false;
-    value = value * 10 + (digit - '0');
-    if (value >= firstCompoundPrecision) return false;
-  }
-  return true;
-}
-
 std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema,
                                                              ArrowArrayView* array,
                                                              PyObject* context, bool useNumpy,
@@ -70,6 +57,7 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
     case SnowflakeType::Type::FIXED: {
       struct ArrowStringView scaleString = ArrowCharView(nullptr);
       struct ArrowStringView precisionString = ArrowCharView(nullptr);
+      const bool isDecimal = schemaView.type == NANOARROW_TYPE_DECIMAL128;
       int scale = 0;
       int precision = 38;
       if (metadata != nullptr) {
@@ -78,17 +66,22 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
                                      "[Snowflake Exception] error getting 'scale' from "
                                      "Arrow metadata, error code: %d",
                                      returnCode);
+        if (isDecimal && !decimal128ScaleMatches(scaleString, schemaView.decimal_scale)) {
+          return std::make_shared<sf::DecimalFromDecimalConverter>(context, array,
+                                                                   schemaView.decimal_scale);
+        }
         returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("precision"), &precisionString);
         SF_CHECK_ARROW_RC_AND_RETURN(returnCode, nullptr,
                                      "[Snowflake Exception] error getting 'precision' "
                                      "from Arrow metadata, error code: %d",
                                      returnCode);
-        scale = std::stoi(std::string(scaleString.data, scaleString.size_bytes));
+        scale = isDecimal ? schemaView.decimal_scale
+                          : std::stoi(std::string(scaleString.data, scaleString.size_bytes));
         precision = std::stoi(std::string(precisionString.data, precisionString.size_bytes));
       }
 
       ArrowType type = schemaView.type;
-      if (type == NANOARROW_TYPE_DECIMAL128 && decimal128FitsInt64(array)) {
+      if (isDecimal && decimal128FitsInt64(array)) {
         type = NANOARROW_TYPE_INT64;
       }
       switch (type) {

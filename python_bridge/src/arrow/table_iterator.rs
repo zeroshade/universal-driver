@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyType;
 use sf_core::utils::sync::MutexRecoverExt;
 
-use super::table::TableConverter;
+use super::table::{CollectionDecimalWidths, TableConverter};
 use crate::arrow::error::{PlanError, StreamError, wrap_row_conversion};
 use crate::arrow::stream::RowStream;
 
@@ -131,6 +131,11 @@ impl ArrowStreamTableIterator {
             .map_err(|err| wrap_row_conversion(py, err))
     }
 
+    fn collect_batches(&mut self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        self.all_batches(py)
+            .map_err(|err| wrap_row_conversion(py, err))
+    }
+
     fn get_converted_schema(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.converted_schema(py)
             .map_err(|err| wrap_row_conversion(py, err))
@@ -178,6 +183,44 @@ impl ArrowStreamTableIterator {
         };
         let types = self.pyarrow(py)?;
         export_record_batch(py, types, converted)
+    }
+
+    fn take_converted_batches(&mut self) -> Result<Vec<RecordBatch>, TakeError> {
+        let mut widths = CollectionDecimalWidths::from_schema(self.wire_schema.as_ref());
+        let resolve_widths = !widths.is_empty();
+        let mut batches = Vec::new();
+        let mut stream = self.stream.lock_recover();
+
+        while let Some(batch) = stream.load_next_batch()? {
+            if resolve_widths {
+                // Even the first narrow batch must retain exact mantissas if a later batch is wide.
+                widths.observe_batch(&batch);
+                batches.push(batch);
+            } else {
+                batches.push(self.converter.convert_batch(batch)?);
+            }
+        }
+
+        if resolve_widths {
+            Ok(batches
+                .into_iter()
+                .map(|batch| self.converter.convert_collected_batch(batch, &widths))
+                .collect::<Result<_, _>>()?)
+        } else {
+            Ok(batches)
+        }
+    }
+
+    fn all_batches(&mut self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        let batches = py.detach(|| self.take_converted_batches())?;
+        if batches.is_empty() {
+            return Ok(Vec::new());
+        }
+        let types = self.pyarrow(py)?;
+        batches
+            .into_iter()
+            .map(|batch| export_record_batch(py, types, batch))
+            .collect()
     }
 
     fn converted_schema(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {

@@ -13,7 +13,7 @@ use super::Column;
 use super::decode::PyMaterializer;
 use super::numpy::NumpyProvider;
 use crate::arrow::converters::util::{IntColumn, IntColumn64, py_decimal_from_coeff_exp, py_none};
-use crate::arrow::fixed_i64::decimal128_fits_i64;
+use crate::arrow::fixed_i64::{decimal128_fits_i64, decimal128_scale_matches};
 use crate::arrow::plan::SnowflakeFieldType;
 use crate::arrow::scaled_f64::scaled_f64;
 
@@ -55,10 +55,11 @@ fn py_long_from_i64<'py>(py: Python<'py>, value: i64) -> PyResult<Bound<'py, PyA
 pub(super) fn from_column(
     array: &ArrayRef,
     field_type: &SnowflakeFieldType,
-    scale: u32,
+    logical_scale: Option<u32>,
     numpy: Arc<NumpyProvider>,
     use_numpy: bool,
 ) -> PyResult<Column> {
+    let scale = logical_scale.unwrap_or_default();
     let use_i64_fast_path = scale == 0 && !use_numpy;
     if use_i64_fast_path && is_i64_width(array) {
         return Ok(Column::NumberI64(NumberI64Column {
@@ -66,22 +67,25 @@ pub(super) fn from_column(
         }));
     }
     let values = IntColumn::from_fixed(array, field_type)?;
-    let fits_i64 = match &values {
-        // Scaled Python Decimal already uses the same materializer for either width.
-        IntColumn::Decimal128(array) => {
-            (use_i64_fast_path || use_numpy) && decimal128_fits_i64(array)
-        }
-        _ => true,
+    let (can_narrow, decimal_scale) = match &values {
+        // Only trust the logical scale to select the integer path when it agrees with Arrow.
+        IntColumn::Decimal128(array) => (
+            (use_i64_fast_path || use_numpy)
+                && decimal128_scale_matches(logical_scale, array.scale())
+                && decimal128_fits_i64(array),
+            i32::from(array.scale()),
+        ),
+        _ => (true, scale as i32),
     };
     if use_i64_fast_path
-        && fits_i64
+        && can_narrow
         && let IntColumn::Decimal128(array) = values
     {
         return Ok(Column::NumberI64(NumberI64Column {
             values: IntColumn64::NarrowedDecimal128(array),
         }));
     }
-    if use_numpy && fits_i64 {
+    if use_numpy && can_narrow {
         if scale == 0 {
             return Ok(Column::NumberNumpyInt(NumberColumn {
                 values,
@@ -95,7 +99,9 @@ pub(super) fn from_column(
     }
     Ok(Column::Number(NumberColumn {
         values,
-        materializer: NumberMaterializer { scale },
+        materializer: NumberMaterializer {
+            scale: decimal_scale,
+        },
     }))
 }
 
@@ -107,7 +113,7 @@ fn is_i64_width(array: &ArrayRef) -> bool {
 }
 
 pub(crate) struct NumberMaterializer {
-    scale: u32,
+    scale: i32,
 }
 
 impl PyMaterializer<SnowflakeFixed> for NumberMaterializer {
@@ -117,7 +123,7 @@ impl PyMaterializer<SnowflakeFixed> for NumberMaterializer {
         if self.scale == 0 {
             return Ok(value.into_pyobject(py)?.into_any());
         }
-        py_decimal_from_coeff_exp(py, value, -(self.scale as i32))
+        py_decimal_from_coeff_exp(py, value, -self.scale)
     }
 }
 
@@ -164,7 +170,10 @@ mod tests {
     use crate::arrow::plan::SnowflakeFieldType;
 
     fn number(scale: u32, precision: u32) -> SnowflakeFieldType {
-        SnowflakeFieldType::Number { scale, precision }
+        SnowflakeFieldType::Number {
+            scale: Some(scale),
+            precision,
+        }
     }
 
     #[test]
