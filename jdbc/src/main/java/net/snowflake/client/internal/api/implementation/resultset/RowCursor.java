@@ -18,5 +18,5 @@ interface RowCursor extends AutoCloseable {
 
   boolean isLast();
 
-  int getCurrentRow();
+  long getCurrentRow();
 }

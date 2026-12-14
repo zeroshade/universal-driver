@@ -111,12 +111,11 @@ fn validate_fields(expected: &SchemaRef, schema: &SchemaRef) -> Result<(), PlanE
         .context(ColumnConvertSnafu);
     }
 
-    // An exact output field can replace a batch field, so only physical width may differ.
     for (index, (expected, field)) in expected.fields().iter().zip(schema.fields()).enumerate() {
         if expected != field
             && (expected.name() != field.name()
                 || expected.is_nullable() != field.is_nullable()
-                || expected.metadata() != field.metadata()
+                || logical_type(expected) != logical_type(field)
                 || !compatible_widths(expected, field))
         {
             return Err(ArrowError::CastError(format!(
@@ -141,12 +140,13 @@ fn width_logical_type(field: &Field) -> Option<&str> {
 }
 
 fn compatible_widths(expected: &Field, field: &Field) -> bool {
-    // Only FIXED and simple-interval fields are ever replaced. Any other
-    // column keeps its own field, and its converter decides which physical
-    // types it takes.
-    let Some(logical) = width_logical_type(expected) else {
+    // A shared exact field can replace either input, so metadata and coefficient scales must agree.
+    let Some(logical) = width_logical_type(expected).or_else(|| width_logical_type(field)) else {
         return true;
     };
+    if expected.metadata() != field.metadata() {
+        return false;
+    }
     let Some(scale) = coefficient_scale(expected, logical) else {
         return false;
     };

@@ -41,6 +41,12 @@ pub trait ParseChunk: Send + Sync + Clone + 'static {
         data: Vec<u8>,
         expected_rows: Option<i32>,
     ) -> Result<Vec<RecordBatch>, ArrowError>;
+
+    /// Rejects an advertised row count no body could match, so the chunk is
+    /// not downloaded to find that out.
+    fn check_expected_rows(&self, _expected_rows: Option<i32>) -> Result<(), ArrowError> {
+        Ok(())
+    }
 }
 
 /// Downloads and parses one chunk, holding a `downloads` permit only while
@@ -57,6 +63,7 @@ pub(super) async fn download_and_parse<P: ParseChunk>(
     downloads: Option<&Semaphore>,
 ) -> Result<Vec<RecordBatch>, ArrowError> {
     let expected_rows = data.row_count;
+    parser.check_expected_rows(expected_rows)?;
     let mut retry = Some(data.clone());
     let mut first_failure = None;
     // `spawn_blocking` leaves a scoped subscriber behind, and the driver's log
@@ -575,6 +582,26 @@ mod tests {
                 error
             );
         }
+    }
+
+    #[tokio::test]
+    async fn negative_json_row_count_is_rejected_without_a_download() {
+        let parser = crate::chunks::JsonChunkParser {
+            row_types: vec![crate::query_types::RowType::fixed("n", true, 10, 0)],
+        };
+        let downloader = ScriptedDownloader::new(vec![Err("unreachable".to_string())]);
+        let mut negative = chunk(0);
+        negative.row_count = Some(-1);
+
+        let error = download_and_parse(&downloader, parser, negative, None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Invalid argument error: advertised row count is negative"
+        );
+        assert_eq!(*downloader.calls.lock().unwrap(), 0);
     }
 
     #[tokio::test]

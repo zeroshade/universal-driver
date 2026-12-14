@@ -170,7 +170,11 @@ impl TableConverter {
                 );
             }
             Some("TIME") => time::convert(field, column),
-            Some("INTERVAL_DAY_TIME") => interval::convert(field, column),
+            Some("INTERVAL_DAY_TIME") => interval::convert(
+                field,
+                column,
+                matches!(width, Some(DecimalWidth::Narrow(_))),
+            ),
             Some("TIMESTAMP_NTZ") => {
                 timestamp::convert_ntz(field, column, self.force_microsecond_precision)
             }

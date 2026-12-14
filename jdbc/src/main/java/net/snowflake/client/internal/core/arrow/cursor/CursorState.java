@@ -2,7 +2,7 @@ package net.snowflake.client.internal.core.arrow.cursor;
 
 public final class CursorState {
   private boolean wasNull = false;
-  private int currentRow = -1;
+  private long currentRow = -1;
   private boolean afterLast = false;
 
   private int currentRowInBatch = -1;
@@ -27,7 +27,7 @@ public final class CursorState {
     this.wasNull = wasNull;
   }
 
-  public int getCurrentRow() {
+  public long getCurrentRow() {
     return currentRow;
   }
 

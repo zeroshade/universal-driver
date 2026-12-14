@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.sql.Date;
@@ -30,10 +31,13 @@ import net.snowflake.client.internal.core.arrow.converters.DataConversionContext
 import net.snowflake.client.internal.core.arrow.cursor.ArrowBatchReader;
 import net.snowflake.client.internal.core.arrow.cursor.ArrowResources;
 import net.snowflake.client.internal.core.arrow.cursor.ColumnBatchListReader;
+import net.snowflake.client.internal.core.arrow.cursor.CursorState;
 import net.snowflake.client.internal.core.arrow.vector.Column;
 import net.snowflake.client.internal.core.arrow.vector.ColumnBatch;
 import net.snowflake.client.internal.core.arrow.vector.ColumnBuilder;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class ArrowRowReaderTest {
 
@@ -261,6 +265,38 @@ class ArrowRowReaderTest {
 
       assertTrue(reader.next());
       assertTrue(reader.isLast());
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"2147483648, 2147483647", "2147483649, 0"})
+  void shouldReportLastRowBeyondJdbcIntegerRange(long totalRowCount, int previousJdbcRow)
+      throws Exception {
+    ArrowResources res = buildResources(new int[][] {{1}, {2}}, new String[][] {{"a"}, {"b"}});
+    ArrowRowReader reader = new ArrowRowReader(res, new DataContextStub(), totalRowCount);
+    try (SnowflakeResultSetImpl resultSet =
+        new SnowflakeResultSetImpl(null, null, reader, null, false)) {
+      // Simulate having traversed the preceding batches without materializing billions of rows.
+      Field cursor = ArrowRowReader.class.getDeclaredField("cursor");
+      cursor.setAccessible(true);
+      Field currentRow = CursorState.class.getDeclaredField("currentRow");
+      currentRow.setAccessible(true);
+      currentRow.setInt(cursor.get(reader), (int) (totalRowCount - 3));
+
+      assertTrue(resultSet.next());
+      assertFalse(resultSet.isLast());
+      assertEquals(previousJdbcRow, resultSet.getRow());
+
+      assertTrue(resultSet.next());
+      assertTrue(resultSet.isLast());
+      assertFalse(resultSet.isBeforeFirst());
+      assertFalse(resultSet.isFirst());
+      assertFalse(resultSet.isAfterLast());
+      assertEquals(0, resultSet.getRow());
+
+      assertFalse(resultSet.next());
+      assertTrue(resultSet.isAfterLast());
+      assertFalse(resultSet.isLast());
     }
   }
 

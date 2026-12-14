@@ -407,7 +407,13 @@ fn row_types_to_columns(row_types: &[RowType]) -> Vec<ColumnMetadata> {
             // `vectorDimension` is what the decoders validate and use, so a
             // VECTOR column is not rebuilt from the catalog dimension: one
             // without it stays without it.
-            let dimension = if rt.type_.eq_ignore_ascii_case("vector") {
+            // The row-type parser lets a non-empty `extTypeName` name the type.
+            let effective_type = rt
+                .ext_type_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&rt.type_);
+            let dimension = if effective_type.eq_ignore_ascii_case("vector") {
                 rt.vector_dimension
             } else {
                 rt.dimension.filter(|&d| d > 0).or(rt.vector_dimension)
@@ -1694,12 +1700,20 @@ mod tests {
             column("vector", Some(3), None),
             column("vector", Some(3), Some(4)),
             column("array", Some(3), None),
+            RowType {
+                ext_type_name: Some("VECTOR".to_string()),
+                ..column("array", Some(2), Some(3))
+            },
+            RowType {
+                ext_type_name: Some("VECTOR".to_string()),
+                ..column("array", Some(2), None)
+            },
         ])
         .iter()
         .map(|column| column.dimension)
         .collect();
 
-        assert_eq!(dimensions, [None, Some(4), Some(3)]);
+        assert_eq!(dimensions, [None, Some(4), Some(3), Some(3), None]);
     }
 
     #[test]

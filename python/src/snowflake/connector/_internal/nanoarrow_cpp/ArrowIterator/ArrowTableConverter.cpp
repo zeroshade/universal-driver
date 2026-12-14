@@ -209,9 +209,20 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
     }
 
     case SnowflakeType::Type::INTERVAL_DAY_TIME: {
-      if (columnSchemaView.type == NANOARROW_TYPE_DECIMAL128 &&
-          columnSchemaView.decimal_scale != 0) {
-        break;
+      if (columnSchemaView.type == NANOARROW_TYPE_DECIMAL128) {
+        if (columnSchemaView.decimal_scale != 0) break;
+        if (decimalWidth != DecimalWidth::FitsInt64) {
+          ArrowStringView precision{};
+          returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("precision"),
+                                             &precision);
+          SF_CHECK_ARROW_RC(returnCode,
+                            "[Snowflake Exception] error getting 'precision', "
+                            "error code: %d",
+                            returnCode);
+          if (isSimpleDayTimePrecision(precision) && !decimal128FitsInt64(columnArray)) {
+            break;
+          }
+        }
       }
       int scale = 9;
       if (metadata != nullptr) {
@@ -599,7 +610,6 @@ void ArrowTableConverter::convertIntervalDayTimeColumn_nanoarrow(
     if (ArrowArrayViewIsNull(columnArray, rowIdx)) {
       returnCode = ArrowArrayAppendNull(newArray, 1);
     } else {
-      // Duration[ns] keeps the low 64 bits of wide intervals, as before.
       returnCode = ArrowArrayAppendInt(newArray, getFixedInt64(columnArray, rowIdx));
     }
     SF_CHECK_ARROW_RC(returnCode,

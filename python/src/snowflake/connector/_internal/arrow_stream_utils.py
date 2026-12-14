@@ -247,17 +247,16 @@ def collect_arrow_table(
     :func:`normalize_empty_schema`.
     """
     batches = table_iterator.collect_batches()
-    if batches:
-        try:
+    try:
+        if batches:
             return pyarrow.Table.from_batches(batches)
-        except BaseException:
-            table_iterator._mark_collection_failed()
-            raise
+        if not force_return_table:
+            return None
 
-    if not force_return_table:
-        return None
-
-    schema = table_iterator.get_converted_schema()
-    if columns_metadata:
-        schema = normalize_empty_schema(schema, columns_metadata)
-    return schema.empty_table()
+        schema = table_iterator.get_converted_schema()
+        if columns_metadata:
+            schema = normalize_empty_schema(schema, columns_metadata)
+        return schema.empty_table()
+    except BaseException:
+        table_iterator._mark_collection_failed()
+        raise

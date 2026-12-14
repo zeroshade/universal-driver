@@ -60,6 +60,16 @@ pub fn convert_string_rowset_to_arrow_reader(
 }
 
 impl ParseChunk for JsonChunkParser {
+    // Not a damaged body, so not reported as one.
+    fn check_expected_rows(&self, expected_rows: Option<i32>) -> Result<(), ArrowError> {
+        if expected_rows.is_some_and(|rows| rows < 0) {
+            return Err(ArrowError::InvalidArgumentError(
+                "advertised row count is negative".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     #[tracing::instrument(
         name = "core_arrow_decode",
         target = "sf_core::perf",
@@ -72,12 +82,7 @@ impl ParseChunk for JsonChunkParser {
         expected_rows: Option<i32>,
     ) -> Result<Vec<RecordBatch>, ArrowError> {
         let expected_cols = self.row_types.len();
-        // No body can match it, so it is not reported as a damaged one.
-        if expected_rows.is_some_and(|rows| rows < 0) {
-            return Err(ArrowError::InvalidArgumentError(
-                "advertised row count is negative".to_string(),
-            ));
-        }
+        self.check_expected_rows(expected_rows)?;
         // Checked before the builders exist: a VECTOR column reserves its whole
         // dimension per row of capacity. A chunk with rows stops this scan at
         // its first bracket.
@@ -498,7 +503,9 @@ impl ColumnBuilder {
                     }
                 } else {
                     FixedStorage::I128 {
-                        builder: arrow::array::PrimitiveBuilder::with_capacity(capacity),
+                        builder: arrow::array::PrimitiveBuilder::with_capacity(
+                            capacity.min(MAX_RESERVED_DECIMALS),
+                        ),
                     }
                 },
             },
@@ -623,7 +630,9 @@ impl ColumnBuilder {
                 } else {
                     ColumnBuilder::IntervalDaySecond {
                         storage: IntervalDaySecondStorage::I128 {
-                            builder: arrow::array::PrimitiveBuilder::with_capacity(capacity),
+                            builder: arrow::array::PrimitiveBuilder::with_capacity(
+                                capacity.min(MAX_RESERVED_DECIMALS),
+                            ),
                         },
                     }
                 }
@@ -1352,6 +1361,11 @@ fn minimal_twos_complement(bytes: &[u8]) -> Vec<u8> {
 
     bytes[start..].to_vec()
 }
+
+/// Cap on the Decimal128 values a column reserves up front (16 MiB of them):
+/// the estimate comes from the body length, and sixteen bytes a row can turn a
+/// body under the download cap into a 2 GiB request before the first cell.
+const MAX_RESERVED_DECIMALS: usize = 1 << 20;
 
 /// The widest FIXED column whose every value fits in i64.
 const MAX_I64_FIXED_PRECISION: u64 = 18;

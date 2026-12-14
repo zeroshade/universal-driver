@@ -36,7 +36,7 @@ class ConvertingRowReader implements RowReader {
   private Object[] currentRow;
   private boolean wasNull;
   private boolean closed;
-  private int currentRowIndex = -1;
+  private long currentRowIndex = -1;
   private boolean afterLast;
 
   // One-row look-ahead buffer, populated by isLast() to peek past the current row. When
@@ -127,7 +127,7 @@ class ConvertingRowReader implements RowReader {
   }
 
   @Override
-  public int getCurrentRow() {
+  public long getCurrentRow() {
     return currentRowIndex;
   }
 

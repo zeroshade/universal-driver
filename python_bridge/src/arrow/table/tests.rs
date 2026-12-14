@@ -375,26 +375,14 @@ fn convert_batch_simple_interval_day_time_decimal128_matches_int64() {
 }
 
 #[test]
-fn convert_batch_interval_day_time_wraps_decimal128_outside_i64() {
-    let beyond = i64::MAX as i128 + 1;
-    let below = i64::MIN as i128 - 1;
-    let column = Decimal128Array::from(vec![Some(beyond), Some(below)])
-        .with_precision_and_scale(38, 0)
-        .unwrap();
-    let converted = converter()
-        .convert_batch(interval_batch(column, "146"))
-        .unwrap();
-    let values = converted
-        .column(0)
-        .as_any()
-        .downcast_ref::<DurationNanosecondArray>()
-        .unwrap();
-    assert_eq!(
-        values,
-        &DurationNanosecondArray::from(vec![Some(beyond as i64), Some(below as i64)])
-    );
-    assert_ne!(beyond, i128::from(beyond as i64));
-    assert_ne!(below, i128::from(below as i64));
+fn convert_batch_wide_simple_interval_day_time_stays_decimal128() {
+    for outside_i64 in [10_368_000_000_000_000_000, i128::from(i64::MIN) - 1] {
+        let column = Decimal128Array::from(vec![Some(1), None, Some(outside_i64)])
+            .with_precision_and_scale(38, 0)
+            .unwrap();
+        let batch = interval_batch(column, "146");
+        assert_eq!(converter().convert_batch(batch.clone()).unwrap(), batch);
+    }
 }
 
 const EPOCH_2024: i64 = 1_705_314_600;
@@ -744,9 +732,8 @@ fn convert_batch_timestamp_tz_omitted_byte_length_is_16() {
     );
 }
 
-#[test]
-fn convert_batch_timestamp_tz_byte_length_16_matches_struct() {
-    let array = StructArray::try_new(
+fn tz16_struct(epoch: i64, fraction: i32) -> StructArray {
+    StructArray::try_new(
         vec![
             Field::new("epoch", DataType::Int64, true),
             Field::new("fraction", DataType::Int32, true),
@@ -754,19 +741,23 @@ fn convert_batch_timestamp_tz_byte_length_16_matches_struct() {
         ]
         .into(),
         vec![
-            Arc::new(Int64Array::from(vec![Some(EPOCH_2024)])),
-            Arc::new(Int32Array::from(vec![Some(123_456_789)])),
+            Arc::new(Int64Array::from(vec![Some(epoch)])),
+            Arc::new(Int32Array::from(vec![Some(fraction)])),
             Arc::new(Int32Array::from(vec![Some(1440)])),
         ],
         None,
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn convert_batch_timestamp_tz_byte_length_16_matches_struct() {
     let converted = TableConverter::new(false, false, Some("UTC".into()))
         .convert_batch(timestamp_struct_batch(
             "TIMESTAMP_TZ",
             "9",
             &[("byteLength", "16")],
-            array,
+            tz16_struct(EPOCH_2024, 123_456_789),
         ))
         .unwrap();
     assert_eq!(
@@ -827,6 +818,41 @@ fn tz8_struct(epochs: Vec<Option<i64>>) -> StructArray {
         None,
     )
     .unwrap()
+}
+
+#[test]
+fn collect_timestamp_tz_with_mixed_byte_lengths() {
+    let epoch_ns = EPOCH_2024 * 1_000_000_000;
+    let compact = timestamp_struct_batch(
+        "TIMESTAMP_TZ",
+        "9",
+        &[("byteLength", "8")],
+        tz8_struct(vec![Some(epoch_ns + 234_567_890)]),
+    );
+    let split = timestamp_struct_batch(
+        "TIMESTAMP_TZ",
+        "9",
+        &[("byteLength", "16")],
+        tz16_struct(EPOCH_2024, 123_456_789),
+    );
+    let schema = compact.schema();
+
+    let batches = TableConverter::new(false, false, Some("UTC".into()))
+        .convert_collected_batches(&schema, vec![compact, split])
+        .unwrap();
+
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].schema(), batches[1].schema());
+    for (batch, nanos) in batches.iter().zip([234_567_890, 123_456_789]) {
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .unwrap(),
+            &TimestampNanosecondArray::from(vec![epoch_ns + nanos]).with_timezone("UTC")
+        );
+    }
 }
 
 #[test]

@@ -486,11 +486,12 @@ public class SnowflakeResultSetImpl implements InternalResultSet, DelegatingWrap
   @NoTelemetry
   public int getRow() {
     checkClosed();
-    int currentRow = rowReader.getCurrentRow();
-    if (currentRow < 0 || rowReader.isAfterLast()) {
+    long currentRow = rowReader.getCurrentRow();
+    // Do not return a wrapped row number when the 1-based position cannot fit in a JDBC int.
+    if (currentRow < 0 || currentRow >= Integer.MAX_VALUE || rowReader.isAfterLast()) {
       return 0;
     }
-    return currentRow + 1; // JDBC rows are 1-based
+    return (int) (currentRow + 1);
   }
 
   @Override

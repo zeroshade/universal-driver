@@ -78,49 +78,41 @@ bool CArrowStreamIterator::loadNextBatch() {
   m_rowCount = 0;
   m_columnConverters.clear();
 
-  // Create new array for next batch
-  m_currentArray.reset();
   m_currentArrayView.reset();
-
-  // Get next batch from stream
-  // IMPORTANT: Release the GIL during get_next() to avoid deadlocks.
-  // Similar practice happens in pyarrow.
-  int returnCode;
   ArrowArrayStream* stream = m_stream.get();
-  {
-    Py_BEGIN_ALLOW_THREADS
-    returnCode = stream->get_next(stream, m_currentArray.get());
-    Py_END_ALLOW_THREADS
-  }
+  do {
+    m_currentArray.reset();
+    int returnCode;
+    {
+      // Release the GIL so stream callbacks can acquire it.
+      Py_BEGIN_ALLOW_THREADS
+      returnCode = stream->get_next(stream, m_currentArray.get());
+      Py_END_ALLOW_THREADS
+    }
 
-  if (returnCode != 0) {
-    const char* error_msg = stream->get_last_error(stream);
-    std::string errorInfo = Logger::formatString(
-        "[Snowflake Exception] error getting next batch from stream: %s, error code: %d",
-        error_msg ? error_msg : "unknown", returnCode);
-    logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
-    PyErr_SetString(PyExc_Exception, errorInfo.c_str());
-    return false;
-  }
+    if (returnCode != NANOARROW_OK) {
+      const char* error_msg = stream->get_last_error(stream);
+      std::string errorInfo = Logger::formatString(
+          "[Snowflake Exception] error getting next batch from stream: %s, error code: %d",
+          error_msg ? error_msg : "unknown", returnCode);
+      logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+      PyErr_SetString(PyExc_Exception, errorInfo.c_str());
+      return false;
+    }
 
-  // Check if stream is exhausted (release is null means no more data)
-  if (m_currentArray->release == nullptr) {
-    m_streamExhausted = true;
-    logger->debug(__FILE__, __func__, __LINE__, "Stream exhausted");
-    return false;
-  }
+    if (m_currentArray->release == nullptr) {
+      m_streamExhausted = true;
+      logger->debug(__FILE__, __func__, __LINE__, "Stream exhausted");
+      return false;
+    }
+  } while (m_currentArray->length == 0);
 
   const int64_t rowCount = m_currentArray->length;
   logger->debug(__FILE__, __func__, __LINE__, "Loaded batch with %lld rows", rowCount);
 
-  // Handle empty batches
-  if (rowCount == 0) {
-    return loadNextBatch();  // Try next batch
-  }
-
   // Initialize array view
   ArrowError error;
-  returnCode = ArrowArrayViewInitFromSchema(m_currentArrayView.get(), m_schema.get(), &error);
+  int returnCode = ArrowArrayViewInitFromSchema(m_currentArrayView.get(), m_schema.get(), &error);
   if (returnCode != NANOARROW_OK) {
     std::string errorInfo = Logger::formatString(
         "[Snowflake Exception] error initializing ArrowArrayView: %s, error code: %d",

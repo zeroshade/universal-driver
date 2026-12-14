@@ -67,7 +67,7 @@ class InMemoryRowReader implements RowReader {
   }
 
   @Override
-  public int getCurrentRow() {
+  public long getCurrentRow() {
     return currentRow;
   }
 

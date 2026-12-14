@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import ctypes
 import locale
+import subprocess
+import sys
 
 from datetime import timedelta
 from decimal import Decimal, Inexact, localcontext
+from itertools import chain, repeat
+from pathlib import Path
 
 import pytest
 
@@ -112,6 +116,30 @@ def test_cython_rows_raise_on_late_stream_error(with_default):
             next(iterator)
     finally:
         del iterator
+
+
+def _check_cython_rows_after_empty_batches():
+    batch = _fixed_batch([1], 0, decimal=False)
+    empty = batch.slice(0, 0)
+    batches = chain(repeat(empty, 32_768), (batch,), repeat(empty, 32_768))
+    stream = ArrowArrayStream()
+    pa.RecordBatchReader.from_batches(batch.schema, batches)._export_to_c(ctypes.addressof(stream))
+    assert list(ArrowStreamIterator(ctypes.addressof(stream), ArrowConverterContext())) == [(1,)]
+
+
+def test_cython_rows_skip_long_runs_of_empty_batches():
+    # A native stack overflow must not crash the rest of the suite.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tests.unit.test_arrow_fixed import _check_cython_rows_after_empty_batches; "
+            "_check_cython_rows_after_empty_batches()",
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        check=True,
+        timeout=30,
+    )
 
 
 @pytest.mark.parametrize("decimal", [False, True], ids=["int64", "decimal128"])
@@ -242,21 +270,20 @@ def test_cython_decimal_interval_keeps_existing_rows(precision, wide, use_numpy)
 
 
 @pytest.mark.parametrize(
-    "precision, wide",
-    [(SIMPLE_INTERVAL_PRECISION, False), (COMPOUND_INTERVAL_PRECISION, False), (SIMPLE_INTERVAL_PRECISION, True)],
-    ids=["simple", "compound", "simple-overflow"],
+    "precision",
+    [SIMPLE_INTERVAL_PRECISION, COMPOUND_INTERVAL_PRECISION],
+    ids=["simple", "compound"],
 )
-def test_cython_decimal_interval_table_keeps_duration_ns(precision, wide):
+def test_cython_in_range_decimal_interval_table_keeps_duration_ns(precision):
     nanos = [INT64_MAX, None, -1, 1_234_567]
-    expected = [*nanos, WIDE_INTERVAL_NS - 2**64] if wide else nanos
-    decimal = _interval_batch([*nanos, WIDE_INTERVAL_NS] if wide else nanos, precision, decimal=True)
+    decimal = _interval_batch(nanos, precision, decimal=True)
     decimal_stream = _export_batches(decimal)
     (actual,) = _table_iterator(decimal_stream, number_to_decimal=False)
 
     assert actual.column(0).type == pa.duration("ns")
-    assert actual.column(0).cast(pa.int64()).to_pylist() == expected
+    assert actual.column(0).cast(pa.int64()).to_pylist() == nanos
 
-    if precision == SIMPLE_INTERVAL_PRECISION and not wide:
+    if precision == SIMPLE_INTERVAL_PRECISION:
         integer = _interval_batch(nanos, precision, decimal=False)
         integer_stream = _export_batches(integer)
         (integer_table,) = _table_iterator(integer_stream, number_to_decimal=False)
@@ -268,6 +295,20 @@ def use_core_arrow(request):
     if request.param and not sf_core_python.native_arrow_enabled():
         pytest.skip("native Arrow extension is unavailable")
     return request.param
+
+
+def test_per_batch_simple_interval_preserves_wide_nanoseconds(use_core_arrow):
+    small = _interval_batch([INT64_MIN, None, INT64_MAX], SIMPLE_INTERVAL_PRECISION, decimal=True)
+    wide = _interval_batch([1, None, 10_368_000_000_000_000_000], SIMPLE_INTERVAL_PRECISION, decimal=True)
+    stream = _export_batches(small, wide)
+
+    narrow_batch, wide_batch = create_table_iterator(
+        ctypes.addressof(stream), context=ArrowConverterContext(), use_core_arrow=use_core_arrow
+    )
+
+    assert narrow_batch.column(0).type == pa.duration("ns")
+    assert narrow_batch.column(0).cast(pa.int64()).to_pylist() == [INT64_MIN, None, INT64_MAX]
+    assert wide_batch.equals(wide, check_metadata=True)
 
 
 def test_scaled_simple_interval_is_not_narrowed(use_core_arrow):
@@ -446,6 +487,24 @@ def test_failed_table_assembly_permanently_fails_iterator(use_core_arrow, offloa
             collect_arrow_table(iterator)
         with pytest.raises(InterfaceError, match="earlier Arrow batch collection failed"):
             next(iterator, None)
+    finally:
+        del iterator
+
+
+def test_failed_empty_table_assembly_permanently_fails_iterator():
+    if not sf_core_python.native_arrow_enabled():
+        pytest.skip("native Arrow extension is unavailable")
+    field = pa.field("t", pa.int64(), metadata={"logicalType": "TIME", "scale": "10"})
+    batch = pa.record_batch([pa.array([], type=field.type)], schema=pa.schema([field]))
+    stream = _export_batches(batch)
+    iterator = create_table_iterator(
+        ctypes.addressof(stream), context=ArrowConverterContext(), use_core_arrow=True
+    )
+    try:
+        with pytest.raises(InterfaceError, match="invalid scale value 10 for TIME"):
+            collect_arrow_table(iterator, force_return_table=True)
+        with pytest.raises(InterfaceError, match="earlier Arrow batch collection failed"):
+            collect_arrow_table(iterator)
     finally:
         del iterator
 
