@@ -15,6 +15,7 @@ use crate::arrow::error::{
     InvalidMetadataSnafu, MissingLogicalTypeSnafu, MissingMetadataSnafu, NestedArrowTypeSnafu,
     PlanError, UnsupportedLogicalTypeSnafu,
 };
+use crate::arrow::fixed_i64::decimal128_scale_matches;
 
 /// Copied from `odbc/src/conversion/number.rs` (`SF_DEFAULT_VARCHAR_MAX_LEN`).
 const SF_DEFAULT_VARCHAR_MAX_LEN: u32 = 16_777_216;
@@ -44,8 +45,8 @@ pub(crate) enum SnowflakeFieldType {
         is_semi_structured: bool,
     },
     Number {
-        scale: Option<u32>,
-        precision: u32,
+        scale: i32,
+        decimal_narrowing: bool,
     },
     Date,
     Time {
@@ -134,17 +135,24 @@ impl SnowflakeFieldType {
                     is_semi_structured: false,
                 })
             }
-            "FIXED" => Ok(Self::Number {
-                scale: if matches!(field.data_type(), DataType::Decimal128(_, _)) {
-                    field
+            "FIXED" => match *field.data_type() {
+                DataType::Decimal128(_, physical_scale) => {
+                    let metadata_scale = field
                         .metadata()
                         .get("scale")
-                        .and_then(|scale| scale.parse().ok())
-                } else {
-                    Some(get_field_metadata(field, "scale")?)
-                },
-                precision: get_field_metadata(field, "precision")?,
-            }),
+                        .and_then(|scale| scale.parse().ok());
+                    // Integer batches inherit the coefficient scale even if the
+                    // metadata does not authorize narrowing Decimal128.
+                    Ok(Self::Number {
+                        scale: i32::from(physical_scale),
+                        decimal_narrowing: decimal128_scale_matches(metadata_scale, physical_scale),
+                    })
+                }
+                _ => Ok(Self::Number {
+                    scale: get_field_metadata(field, "scale")? as i32,
+                    decimal_narrowing: true,
+                }),
+            },
             "DATE" => Ok(Self::Date),
             "TIME" => Ok(Self::Time {
                 // C++ nanoarrow TIME conversion uses scale 9 when the Arrow
@@ -386,8 +394,8 @@ mod tests {
             plan.field_types,
             vec![
                 SnowflakeFieldType::Number {
-                    scale: Some(0),
-                    precision: 38,
+                    scale: 0,
+                    decimal_narrowing: true,
                 },
                 SnowflakeFieldType::Varchar {
                     len: SF_DEFAULT_VARCHAR_MAX_LEN,

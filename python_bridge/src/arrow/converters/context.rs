@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use arrow::array::ArrayRef;
+use arrow::datatypes::Field;
 use arrow::record_batch::RecordBatch;
 use pyo3::prelude::*;
 use pyo3::types::PyString;
@@ -106,8 +107,11 @@ impl ConversionContext {
         let columns = batch
             .columns()
             .iter()
-            .zip(self.plan.field_types.iter())
-            .map(|(array, field_type)| self.converter_from_column(array, field_type))
+            .zip(batch.schema_ref().fields())
+            .zip(&self.plan.field_types)
+            .map(|((array, field), field_type)| {
+                self.converter_for_field(array, field_type, Some(field), true)
+            })
             .collect::<PyResult<Vec<_>>>()?;
         Ok(BatchConverter::new(
             columns,
@@ -116,12 +120,13 @@ impl ConversionContext {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn converter_from_column(
         &self,
         array: &ArrayRef,
         field_type: &SnowflakeFieldType,
     ) -> PyResult<Column> {
-        self.converter_for_field(array, field_type, true)
+        self.converter_for_field(array, field_type, None, true)
     }
 
     pub(super) fn converter_from_child(
@@ -130,24 +135,29 @@ impl ConversionContext {
         field_type: &SnowflakeFieldType,
     ) -> PyResult<Column> {
         // Only top-level result columns received the new Decimal128 representation.
-        self.converter_for_field(array, field_type, false)
+        self.converter_for_field(array, field_type, None, false)
     }
 
     fn converter_for_field(
         &self,
         array: &ArrayRef,
         field_type: &SnowflakeFieldType,
+        field: Option<&Field>,
         allow_decimal_narrowing: bool,
     ) -> PyResult<Column> {
         match *field_type {
             SnowflakeFieldType::Boolean => boolean::from_column(array, field_type),
-            SnowflakeFieldType::Number { scale, .. } => number::from_column(
+            SnowflakeFieldType::Number {
+                scale,
+                decimal_narrowing,
+            } => number::from_column(
                 array,
                 field_type,
+                field,
                 scale,
                 Arc::clone(&self.numpy),
                 self.use_numpy,
-                allow_decimal_narrowing,
+                allow_decimal_narrowing && decimal_narrowing,
             ),
             SnowflakeFieldType::Real => {
                 real::from_column(array, field_type, Arc::clone(&self.numpy), self.use_numpy)

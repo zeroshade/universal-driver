@@ -194,8 +194,8 @@ mod tests {
         Python::initialize();
         let array: ArrayRef = Arc::new(Int32Array::from(vec![Some(7)]));
         let field_type = SnowflakeFieldType::Number {
-            scale: Some(0),
-            precision: 38,
+            scale: 0,
+            decimal_narrowing: true,
         };
         let got = downcast_column::<Int32Array>(&array, &field_type).unwrap();
         assert_eq!(got.value(0), 7);
@@ -206,8 +206,8 @@ mod tests {
         Python::initialize();
         let array: ArrayRef = Arc::new(Int64Array::from(vec![Some(7)]));
         let field_type = SnowflakeFieldType::Number {
-            scale: Some(0),
-            precision: 38,
+            scale: 0,
+            decimal_narrowing: true,
         };
         let err = downcast_column::<Int32Array>(&array, &field_type).unwrap_err();
         Python::attach(|py| {
@@ -228,8 +228,8 @@ mod tests {
     #[test]
     fn int_column64_widens_to_i64_and_reports_null() {
         let field_type = SnowflakeFieldType::Number {
-            scale: Some(0),
-            precision: 38,
+            scale: 0,
+            decimal_narrowing: true,
         };
         let array: ArrayRef = Arc::new(Int8Array::from(vec![Some(i8::MIN), None, Some(i8::MAX)]));
         let column = IntColumn64::from_fixed(&array, &field_type).unwrap();

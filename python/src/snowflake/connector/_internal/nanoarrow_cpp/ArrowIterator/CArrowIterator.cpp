@@ -62,13 +62,13 @@ CArrowIterator::CArrowIterator(char* arrow_bytes, int64_t arrow_bytes_size) {
                     "[Snowflake Exception] error initializing "
                     "ArrowIpcInputStream, error code: %d",
                     returnCode);
-  ArrowArrayStream stream;
+  ArrowArrayStream stream{};
   returnCode = ArrowIpcArrayStreamReaderInit(&stream, &input, nullptr);
-  SF_CHECK_ARROW_RC_AND_RELEASE_ARROW_STREAM(
-      returnCode, stream,
-      "[Snowflake Exception] error initializing ArrowIpcArrayStreamReader, "
-      "error code: %d",
-      returnCode);
+  if (returnCode != NANOARROW_OK) input.release(&input);
+  SF_CHECK_ARROW_RC(returnCode,
+                    "[Snowflake Exception] error initializing ArrowIpcArrayStreamReader, "
+                    "error code: %d",
+                    returnCode);
   returnCode = stream.get_schema(&stream, m_ipcArrowSchema.get());
   SF_CHECK_ARROW_RC_AND_RELEASE_ARROW_STREAM(
       returnCode, stream, "[Snowflake Exception] error getting schema from stream, error code: %d",

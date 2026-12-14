@@ -7,6 +7,7 @@
 
 #include "Python/Common.hpp"
 #include "SnowflakeType.hpp"
+#include "Util/Metadata.hpp"
 
 namespace sf {
 
@@ -146,8 +147,11 @@ uintptr_t CArrowStreamTableIterator::getConvertedSchemaPtr() {
   }
 
   runTranslatingCxxExceptions([this, &emptyView] {
+    const auto width = m_collectionState == CollectionState::Prepared
+                           ? DecimalWidth::Collection
+                           : DecimalWidth::CheckBatch;
     for (int64_t col = 0; col < m_columnCount; col++) {
-      m_converter->convertIfNeeded(m_streamSchemaExport->children[col], emptyView->children[col]);
+      m_converter->convertIfNeeded(m_streamSchemaExport->children[col], emptyView->children[col], width);
       if (py::checkPyError()) return;
     }
   });
@@ -237,39 +241,55 @@ void CArrowStreamTableIterator::prepareCollection() {
   runTranslatingCxxExceptions([this] {
     for (int64_t col = 0; col < m_columnCount; ++col) {
       ArrowSchema* field = m_schema->children[col];
-      if (field->format[0] != 'd') continue;
+      // Narrower integer types cannot exceed the exact float64 integer range.
+      if (field->format[0] != 'd' && field->format[0] != 'l') continue;
+
+      ArrowStringView logical{};
+      int rc = ArrowMetadataGetValue(field->metadata, ArrowCharView("logicalType"), &logical);
+      SF_CHECK_ARROW_RC(rc, "[Snowflake Exception] error reading 'logicalType' metadata, error code: %d", rc);
+      if (logical.data == nullptr) continue;
+      const auto type = SnowflakeType::snowflakeTypeFromString(
+          std::string(logical.data, logical.size_bytes));
+      if (type != SnowflakeType::Type::FIXED && type != SnowflakeType::Type::INTERVAL_DAY_TIME) continue;
 
       ArrowSchemaView view;
       ArrowError error;
-      int rc = ArrowSchemaViewInit(&view, field, &error);
-      SF_CHECK_ARROW_RC(rc, "[Snowflake Exception] error reading decimal field: %s",
+      rc = ArrowSchemaViewInit(&view, field, &error);
+      SF_CHECK_ARROW_RC(rc, "[Snowflake Exception] error reading Arrow field: %s",
                        ArrowErrorMessage(&error));
-      if (view.type != NANOARROW_TYPE_DECIMAL128) continue;
+      const bool isDecimal = view.type == NANOARROW_TYPE_DECIMAL128;
+      if (!isDecimal && view.type != NANOARROW_TYPE_INT64) continue;
 
-      ArrowStringView logical{};
-      ArrowMetadataGetValue(field->metadata, ArrowCharView("logicalType"), &logical);
-      const auto type = SnowflakeType::snowflakeTypeFromString(
-          std::string(logical.data, logical.size_bytes));
+      bool checkPandasPrecision = false;
       ArrowStringView parameter{};
       if (type == SnowflakeType::Type::FIXED) {
-        ArrowMetadataGetValue(field->metadata, ArrowCharView("scale"), &parameter);
-        if (!decimal128ScaleMatches(parameter, view.decimal_scale)) continue;
-      } else if (type == SnowflakeType::Type::INTERVAL_DAY_TIME) {
-        ArrowMetadataGetValue(field->metadata, ArrowCharView("precision"), &parameter);
-        if (view.decimal_scale != 0 || !isSimpleDayTimePrecision(parameter)) continue;
+        rc = ArrowMetadataGetValue(field->metadata, ArrowCharView("scale"), &parameter);
+        SF_CHECK_ARROW_RC(rc, "[Snowflake Exception] error reading 'scale' metadata, error code: %d", rc);
+        if (isDecimal) {
+          if (!decimal128ScaleMatches(parameter, view.decimal_scale)) continue;
+          checkPandasPrecision = view.decimal_scale == 0;
+        } else {
+          int scale;
+          if (!internal::parseMetadataInteger(parameter, scale) || scale != 0) continue;
+          checkPandasPrecision = true;
+        }
       } else {
-        continue;
+        if (!isDecimal || view.decimal_scale != 0) continue;
+        rc = ArrowMetadataGetValue(field->metadata, ArrowCharView("precision"), &parameter);
+        SF_CHECK_ARROW_RC(rc, "[Snowflake Exception] error reading 'precision' metadata, error code: %d", rc);
+        if (!isSimpleDayTimePrecision(parameter)) continue;
       }
 
       if (m_decimalNarrowing.empty()) m_decimalNarrowing.resize(m_columnCount);
       auto& decision = m_decimalNarrowing[col];
       decision.width = DecimalWidth::FitsInt64;
-      decision.checkPandasPrecision = type == SnowflakeType::Type::FIXED && view.decimal_scale == 0;
+      decision.physicalType = view.type;
+      decision.checkPandasPrecision = checkPandasPrecision;
     }
 
     if (m_decimalNarrowing.empty()) return;
 
-    // Float64 and duration conversions cannot be undone without losing decimal values.
+    // A later batch can require decimals even when the earlier batches fit int64.
     while (readNextBatch()) {
       if (m_currentArray->n_children != m_columnCount) {
         PyErr_SetString(PyExc_Exception, "[Snowflake Exception] batch column count does not match stream schema");
@@ -281,19 +301,29 @@ void CArrowStreamTableIterator::prepareCollection() {
         Py_BEGIN_ALLOW_THREADS
         for (int64_t col = 0; col < m_columnCount; ++col) {
           auto& decision = m_decimalNarrowing[col];
-          if (decision.width != DecimalWidth::FitsInt64) continue;
+          const bool checkingRange = decision.width == DecimalWidth::FitsInt64;
+          const bool checkingNulls = decision.width == DecimalWidth::Preserve &&
+                                     decision.checkPandasPrecision;
+          if (!checkingRange && !checkingNulls) continue;
+
           ArrowArrayView column;
-          ArrowArrayViewInitFromType(&column, NANOARROW_TYPE_DECIMAL128);
+          ArrowArrayViewInitFromType(&column, decision.physicalType);
           rc = ArrowArrayViewSetArray(&column, m_currentArray->children[col], &error);
           if (rc != NANOARROW_OK) break;
-          if (!decimal128CanNarrowToInt64(
-                  &column, decision.checkPandasPrecision ? &decision.pandasPrecision : nullptr)) {
+          auto& pandas = decision.pandasPrecision;
+          if (decision.physicalType == NANOARROW_TYPE_INT64) {
+            pandas.observeInt64(&column);
+          } else if (checkingNulls) {
+            pandas.observeNulls(&column);
+          } else if (!decimal128CanNarrowToInt64(
+                         &column, decision.checkPandasPrecision ? &pandas : nullptr)) {
             decision.width = DecimalWidth::Preserve;
           }
+          if (pandas.requiresDecimal()) decision.width = DecimalWidth::DecimalForPandas;
         }
         Py_END_ALLOW_THREADS
       }
-      SF_CHECK_ARROW_RC(rc, "[Snowflake Exception] error reading decimal column: %s",
+      SF_CHECK_ARROW_RC(rc, "[Snowflake Exception] error reading numeric column: %s",
                        ArrowErrorMessage(&error));
       m_bufferedBatches.emplace_back(std::move(m_currentArray));
     }
@@ -329,9 +359,11 @@ void CArrowStreamTableIterator::convertBatch() {
   {
     Py_BEGIN_ALLOW_THREADS
     runTranslatingCxxExceptions([this] {
+      const auto defaultWidth = m_collectionState == CollectionState::Prepared
+                                    ? DecimalWidth::Collection
+                                    : DecimalWidth::CheckBatch;
       for (int64_t col = 0; col < m_columnCount; col++) {
-        const auto width =
-            m_decimalNarrowing.empty() ? DecimalWidth::CheckBatch : m_decimalNarrowing[col].width;
+        const auto width = m_decimalNarrowing.empty() ? defaultWidth : m_decimalNarrowing[col].width;
         if (width != DecimalWidth::Preserve) {
           m_converter->convertIfNeeded(m_exportSchema->children[col],
                                        m_currentArrayView->children[col], width);

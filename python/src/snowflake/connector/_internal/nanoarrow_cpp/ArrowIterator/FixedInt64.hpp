@@ -47,29 +47,59 @@ inline bool isSimpleDayTimePrecision(ArrowStringView precision) {
 struct NullableInt64Precision {
   bool sawNull = false;
   bool sawLargeValue = false;
+
+  static bool isLarge(int64_t coefficient) {
+    constexpr int64_t limit = int64_t{1} << 53;
+    return coefficient < -limit || coefficient > limit;
+  }
+
+  bool requiresDecimal() const { return sawNull && sawLargeValue; }
+
+  void observeNulls(ArrowArrayView* array) {
+    if (sawNull || array->null_count == 0) return;
+    if (array->null_count > 0) {
+      sawNull = true;
+      return;
+    }
+    for (int64_t row = 0; row < array->length; ++row) {
+      if (ArrowArrayViewIsNull(array, row)) {
+        sawNull = true;
+        return;
+      }
+    }
+  }
+
+  void observeInt64(ArrowArrayView* array) {
+    observeNulls(array);
+    if (sawLargeValue || array->null_count == array->length) return;
+    for (int64_t row = 0; row < array->length; ++row) {
+      if (!ArrowArrayViewIsNull(array, row) && isLarge(ArrowArrayViewGetIntUnsafe(array, row))) {
+        sawLargeValue = true;
+        return;
+      }
+    }
+  }
 };
 
 inline bool decimal128CanNarrowToInt64(ArrowArrayView* array,
                                       NullableInt64Precision* pandas = nullptr) {
-  constexpr int64_t maxExactFloat64Int = int64_t{1} << 53;
+  if (pandas) {
+    pandas->observeNulls(array);
+    if (pandas->requiresDecimal()) return false;
+  }
   ArrowDecimal value;
   ArrowDecimalInit(&value, 128, 0, 0);
   for (int64_t row = 0; row < array->length; ++row) {
-    if (ArrowArrayViewIsNull(array, row)) {
-      if (pandas) {
-        if (pandas->sawLargeValue) return false;
-        pandas->sawNull = true;
-      }
-      continue;
-    }
+    if (ArrowArrayViewIsNull(array, row)) continue;
     ArrowArrayViewGetDecimalUnsafe(array, row, &value);
     const int64_t coefficient = ArrowDecimalGetIntUnsafe(&value);
     const uint64_t signExtension = coefficient < 0 ? UINT64_MAX : 0;
-    if (value.words[value.high_word_index] != signExtension) return false;
-    if (pandas && (coefficient < -maxExactFloat64Int || coefficient > maxExactFloat64Int)) {
-      if (pandas->sawNull) return false;
+    const bool fits = value.words[value.high_word_index] == signExtension;
+    if (pandas && (!fits || NullableInt64Precision::isLarge(coefficient))) {
       pandas->sawLargeValue = true;
+      if (pandas->sawNull) return false;
     }
+    if (!fits) return false;
   }
   return true;
 }

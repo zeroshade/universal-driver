@@ -195,16 +195,15 @@ impl ArrowStreamTableIterator {
     }
 
     fn take_converted_batches(&mut self) -> Result<Vec<RecordBatch>, TakeError> {
-        // Convert after the last read so narrower batches retain their exact coefficients.
-        let mut batches = Vec::new();
         let mut stream = self.stream.lock_recover();
-        while let Some(batch) = stream.load_next_batch()? {
-            batches.push(batch);
-        }
-        drop(stream);
-        Ok(self
-            .converter
-            .convert_collected_batches(&self.wire_schema, batches)?)
+        let batches = std::iter::from_fn(|| {
+            stream
+                .load_next_batch()
+                .map_err(TakeError::from)
+                .transpose()
+        });
+        self.converter
+            .convert_collected_batches(&self.wire_schema, batches)
     }
 
     fn check_collection_failure(&self) -> PyResult<()> {
@@ -293,6 +292,7 @@ mod tests {
     use arrow::buffer::NullBuffer;
     use arrow::compute::concat_batches;
     use arrow::datatypes::{DataType, Decimal128Type, Field, Int64Type, Schema, TimeUnit};
+    use arrow::error::ArrowError;
     use arrow::record_batch::RecordBatch;
     use pyo3::exceptions::PyStopIteration;
 
@@ -560,6 +560,71 @@ mod tests {
     }
 
     #[test]
+    fn nullable_unscaled_fixed_keeps_exact_coefficients_within_and_across_batches() {
+        let limit = 1_i64 << 53;
+        let values = [Some(limit + 1), None, Some(-limit - 1)];
+        let exact = values.map(|n| n.map(i128::from));
+        let make = |column: ArrayRef| {
+            let field = Field::new("n", column.data_type().clone(), true)
+                .with_metadata(metadata("FIXED", &[("precision", "20"), ("scale", "0")]));
+            RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column]).unwrap()
+        };
+        let decimal = |values: Vec<Option<i128>>| {
+            Arc::new(
+                Decimal128Array::from(values)
+                    .with_precision_and_scale(38, 0)
+                    .unwrap(),
+            ) as ArrayRef
+        };
+        let assert_exact = |batch: &RecordBatch, expected: &[Option<i128>]| {
+            assert_eq!(converted_type(batch), DataType::Decimal128(20, 0));
+            assert_eq!(
+                batch
+                    .column(0)
+                    .as_primitive::<Decimal128Type>()
+                    .iter()
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        };
+        let converter = TableConverter::new(false, false, None);
+
+        for batch in [
+            make(Arc::new(Int64Array::from(values.to_vec()))),
+            make(decimal(exact.to_vec())),
+        ] {
+            assert_exact(&converter.convert_batch(batch).unwrap(), &exact);
+        }
+
+        let null = make(Arc::new(Int32Array::new_null(1)));
+        for batch in [
+            make(Arc::new(Int64Array::from(vec![limit + 1, -limit - 1]))),
+            make(decimal(vec![exact[0], exact[2]])),
+        ] {
+            let converted = converter
+                .convert_collected_batches::<PlanError>(
+                    null.schema_ref(),
+                    [Ok(null.clone()), Ok(batch)],
+                )
+                .unwrap();
+            assert_eq!(converted[0].schema(), converted[1].schema());
+            assert_exact(&converted[0], &[None]);
+            assert_exact(&converted[1], &[exact[0], exact[2]]);
+        }
+
+        for values in [vec![Some(limit + 1)], vec![Some(-limit), None, Some(limit)]] {
+            let batch = make(Arc::new(Int64Array::from(values)));
+            assert_eq!(converter.convert_batch(batch.clone()).unwrap(), batch);
+            assert_eq!(
+                converter
+                    .convert_collected_batches::<PlanError>(batch.schema_ref(), [Ok(batch.clone())])
+                    .unwrap(),
+                [batch]
+            );
+        }
+    }
+
+    #[test]
     fn collection_rejects_incompatible_fields_before_applying_exact_width() {
         let wide = fixed_decimal_batch(i128::from(i64::MAX) + 1, 2);
         let field = wide
@@ -583,7 +648,10 @@ mod tests {
             )
             .unwrap();
             let error = converter
-                .convert_collected_batches(wide.schema_ref(), vec![wide.clone(), unrelated])
+                .convert_collected_batches::<PlanError>(
+                    wide.schema_ref(),
+                    [Ok(wide.clone()), Ok(unrelated)],
+                )
                 .unwrap_err();
             assert!(
                 error
@@ -610,7 +678,10 @@ mod tests {
         let converter = TableConverter::new(false, false, None);
 
         let batches = converter
-            .convert_collected_batches(narrow.schema_ref(), vec![narrow.clone(), wide])
+            .convert_collected_batches::<PlanError>(
+                narrow.schema_ref(),
+                [Ok(narrow.clone()), Ok(wide)],
+            )
             .unwrap();
 
         assert_eq!(batches.len(), 2);
@@ -652,7 +723,10 @@ mod tests {
         let schema = first.schema();
         let converter = TableConverter::new(true, false, None);
         let error = converter
-            .convert_collected_batches(&schema, vec![first, fixed_decimal_batch(67890, 3)])
+            .convert_collected_batches::<PlanError>(
+                &schema,
+                [Ok(first), Ok(fixed_decimal_batch(67890, 3))],
+            )
             .unwrap_err();
         assert!(
             error
@@ -669,7 +743,10 @@ mod tests {
         let schema = first.schema();
         let converter = TableConverter::new(false, false, None);
         let error = converter
-            .convert_collected_batches(&schema, vec![first, fixed_decimal_batch(1, 38)])
+            .convert_collected_batches::<PlanError>(
+                &schema,
+                [Ok(first), Ok(fixed_decimal_batch(1, 38))],
+            )
             .unwrap_err()
             .to_string();
         assert!(
@@ -677,6 +754,71 @@ mod tests {
             "{error}"
         );
         assert!(!error.contains(&coefficient.to_string()), "{error}");
+    }
+
+    #[test]
+    fn collection_reports_the_first_bad_batch_without_reading_past_it() {
+        let collect = |schema, batch| {
+            let reader = RecordBatchIterator::new(
+                [
+                    Ok(batch),
+                    Err(ArrowError::ExternalError("unread batch".into())),
+                ],
+                schema,
+            );
+            ArrowStreamTableIterator::from_stream(
+                RowStream::from_reader(Box::new(reader)),
+                None,
+                false,
+                false,
+            )
+            .take_converted_batches()
+            .unwrap_err()
+        };
+
+        for with_width_resolution in [false, true] {
+            let mut fields = Vec::new();
+            let mut columns: Vec<ArrayRef> = Vec::new();
+            if with_width_resolution {
+                let number = fixed_decimal_batch(1234, 2);
+                fields.push(number.schema_ref().field(0).clone());
+                columns.push(Arc::clone(number.column(0)));
+            }
+            fields.push(
+                Field::new("d", DataType::Utf8, true).with_metadata(metadata("DECFLOAT", &[])),
+            );
+            columns.push(Arc::new(StringArray::from(vec!["1E0"])));
+            let schema = Arc::new(Schema::new(fields));
+            let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+            let error = collect(schema, batch);
+            assert!(matches!(
+                error,
+                TakeError::Plan(PlanError::UnsupportedSnowflakeType { .. })
+            ));
+        }
+
+        let schema = fixed_decimal_batch(1234, 2).schema();
+        let error = collect(schema, fixed_decimal_batch(1234, 3));
+        assert!(
+            error
+                .to_string()
+                .contains("incompatible Arrow batch field metadata at column 0")
+        );
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("t", DataType::Int64, true)
+                .with_metadata(metadata("TIME", &[("scale", "0")])),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![i64::MAX]))],
+        )
+        .unwrap();
+        let error = collect(schema, batch);
+        assert!(matches!(
+            error,
+            TakeError::Plan(PlanError::TimeDoesNotFit { .. })
+        ));
     }
 
     #[test]

@@ -6,7 +6,7 @@ Logger* FixedSizeListConverter::logger = new Logger("snowflake.connector.FixedSi
 FixedSizeListConverter::FixedSizeListConverter(ArrowArrayView* array) : m_array(array) {}
 
 void FixedSizeListConverter::generateError(const std::string& msg) const {
-  logger->error(__FILE__, __func__, __LINE__, msg.c_str());
+  logger->error(__FILE__, __func__, __LINE__, "%s", msg.c_str());
   PyErr_SetString(PyExc_Exception, msg.c_str());
 }
 
@@ -18,9 +18,9 @@ PyObject* FixedSizeListConverter::toPyObject(int64_t rowIndex) const {
   if (m_array->n_children != 1) {
     std::string errorInfo = Logger::formatString(
         "[Snowflake Exception] invalid arrow element schema for fixed size "
-        "list: got (%d) "
+        "list: got (%lld) "
         "children",
-        m_array->n_children);
+        static_cast<long long>(m_array->n_children));
     this->generateError(errorInfo);
     return nullptr;
   }

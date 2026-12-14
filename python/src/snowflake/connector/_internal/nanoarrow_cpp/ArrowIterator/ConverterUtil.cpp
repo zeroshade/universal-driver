@@ -1,6 +1,6 @@
 #include "ConverterUtil.hpp"
 
-#include <climits>
+#include <cstring>
 #include <memory>
 #include <string>
 
@@ -23,38 +23,91 @@
 #include "StringConverter.hpp"
 #include "TimeConverter.hpp"
 #include "TimeStampConverter.hpp"
+#include "Util/Metadata.hpp"
 #include "nanoarrow.hpp"
 
 namespace sf {
 
 namespace {
 
-bool parseMetadataInteger(ArrowStringView text, int& value) {
-  if (text.size_bytes == 0) return false;
-  const bool negative = text.data[0] == '-';
-  int64_t i = negative || text.data[0] == '+' ? 1 : 0;
-  if (i == text.size_bytes) return false;
+using internal::readIntegerMetadata;
 
-  const int64_t limit = negative ? -static_cast<int64_t>(INT_MIN) : INT_MAX;
-  int64_t magnitude = 0;
-  for (; i < text.size_bytes; ++i) {
-    const int digit = text.data[i] - '0';
-    if (digit < 0 || digit > 9) return false;
-    magnitude = magnitude * 10 + digit;
-    if (magnitude > limit) return false;
-  }
-  value = static_cast<int>(negative ? -magnitude : magnitude);
-  return true;
+bool readTemporalScale(const char* metadata, const char* logicalType, int& scale) {
+  if (!readIntegerMetadata(metadata, "scale", scale)) return false;
+  if (scale >= 0 && scale <= 9) return true;
+
+  PyErr_Format(PyExc_Exception,
+               "[Snowflake Exception] invalid scale value %d for %s column (expected 0-9)",
+               scale, logicalType);
+  return false;
 }
 
-bool readIntegerMetadata(const char* metadata, const char* key, int& value, bool optional = false) {
-  ArrowStringView text{};
-  if (ArrowMetadataGetValue(metadata, ArrowCharView(key), &text) == NANOARROW_OK &&
-      ((optional && text.data == nullptr) || parseMetadataInteger(text, value))) {
-    return true;
+struct TimestampChildren {
+  ArrowArrayView* epoch = nullptr;
+  ArrowArrayView* fraction = nullptr;
+  ArrowArrayView* timezone = nullptr;
+};
+
+bool getTimestampChildren(const ArrowSchemaView& schema, ArrowArrayView* array,
+                          const char* logicalType, bool needsFraction, bool needsTimezone,
+                          TimestampChildren& children) {
+  if (schema.type != NANOARROW_TYPE_STRUCT) {
+    PyErr_Format(PyExc_Exception, "[Snowflake Exception] expected a struct for %s", logicalType);
+    return false;
   }
-  PyErr_Format(PyExc_Exception, "[Snowflake Exception] invalid %s metadata: expected an integer", key);
-  return false;
+
+  const struct {
+    const char* name;
+    ArrowType type;
+    ArrowArrayView** output;
+  } required[] = {
+      {internal::FIELD_NAME_EPOCH.c_str(), NANOARROW_TYPE_INT64, &children.epoch},
+      {internal::FIELD_NAME_FRACTION.c_str(), NANOARROW_TYPE_INT32,
+       needsFraction ? &children.fraction : nullptr},
+      {internal::FIELD_NAME_TIME_ZONE.c_str(), NANOARROW_TYPE_INT32,
+       needsTimezone ? &children.timezone : nullptr},
+  };
+
+  for (int64_t i = 0; i < schema.schema->n_children; ++i) {
+    ArrowSchema* child = schema.schema->children[i];
+    if (child->name == nullptr) continue;
+    for (const auto& field : required) {
+      if (field.output == nullptr || std::strcmp(child->name, field.name) != 0) continue;
+      if (*field.output != nullptr) {
+        PyErr_Format(PyExc_Exception, "[Snowflake Exception] duplicate '%s' child for %s",
+                     field.name, logicalType);
+        return false;
+      }
+      ArrowSchemaView childView;
+      ArrowError error;
+      if (ArrowSchemaViewInit(&childView, child, &error) != NANOARROW_OK) {
+        PyErr_Format(PyExc_Exception, "[Snowflake Exception] invalid '%s' child for %s: %s",
+                     field.name, logicalType, ArrowErrorMessage(&error));
+        return false;
+      }
+      if (childView.type != field.type) {
+        PyErr_Format(PyExc_Exception, "[Snowflake Exception] '%s' child for %s must be %s",
+                     field.name, logicalType, ArrowTypeString(field.type));
+        return false;
+      }
+      *field.output = array->children[i];
+      break;
+    }
+  }
+
+  for (const auto& field : required) {
+    if (field.output != nullptr && *field.output == nullptr) {
+      PyErr_Format(PyExc_Exception, "[Snowflake Exception] missing '%s' child for %s",
+                   field.name, logicalType);
+      return false;
+    }
+  }
+  if (schema.schema->n_children != 1 + needsFraction + needsTimezone) {
+    PyErr_Format(PyExc_Exception, "[Snowflake Exception] unexpected extra children for %s",
+                 logicalType);
+    return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -74,7 +127,7 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
                                "ArrowSchemaView: %s, error code: %d",
                                ArrowErrorMessage(&error), returnCode);
 
-  struct ArrowStringView snowflakeLogicalType = ArrowCharView(nullptr);
+  ArrowStringView snowflakeLogicalType{};
   const char* metadata = schema->metadata;
   returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("logicalType"), &snowflakeLogicalType);
 
@@ -83,7 +136,12 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
                                "Arrow metadata, error code: %d",
                                returnCode);
 
-  SnowflakeType::Type sfType = SnowflakeType::snowflakeTypeFromString(
+  if (snowflakeLogicalType.data == nullptr) {
+    PyErr_SetString(PyExc_Exception, "[Snowflake Exception] missing 'logicalType' in Arrow metadata");
+    return nullptr;
+  }
+
+  const auto sfType = SnowflakeType::snowflakeTypeFromString(
       std::string(snowflakeLogicalType.data, snowflakeLogicalType.size_bytes));
 
   switch (sfType) {
@@ -134,10 +192,10 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
 
         default: {
           std::string errorInfo = Logger::formatString(
-              "[Snowflake Exception] unknown arrow internal data type(%d) "
+              "[Snowflake Exception] unknown arrow internal data type(%s) "
               "for FIXED data",
               NANOARROW_TYPE_ENUM_STRING[schemaView.type]);
-          logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+          logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
           PyErr_SetString(PyExc_Exception, errorInfo.c_str());
           break;
         }
@@ -182,8 +240,8 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
     }
 
     case SnowflakeType::Type::TIME: {
-      int scale = 9;
-      if (metadata != nullptr && !readIntegerMetadata(metadata, "scale", scale)) return nullptr;
+      int scale;
+      if (!readTemporalScale(metadata, "TIME", scale)) return nullptr;
       switch (schemaView.type) {
         case NANOARROW_TYPE_INT32:
         case NANOARROW_TYPE_INT64: {
@@ -193,10 +251,10 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
 
         default: {
           std::string errorInfo = Logger::formatString(
-              "[Snowflake Exception] unknown arrow internal data type(%d) "
+              "[Snowflake Exception] unknown arrow internal data type(%s) "
               "for TIME data",
               NANOARROW_TYPE_ENUM_STRING[schemaView.type]);
-          logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+          logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
           PyErr_SetString(PyExc_Exception, errorInfo.c_str());
           return nullptr;
         }
@@ -205,8 +263,9 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
     }
 
     case SnowflakeType::Type::TIMESTAMP_NTZ: {
-      int scale = 9;
-      if (metadata != nullptr && !readIntegerMetadata(metadata, "scale", scale)) return nullptr;
+      constexpr char logicalType[] = "TIMESTAMP_NTZ";
+      int scale;
+      if (!readTemporalScale(metadata, logicalType, scale)) return nullptr;
       switch (schemaView.type) {
         case NANOARROW_TYPE_INT64: {
           if (useNumpy) {
@@ -219,22 +278,26 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
         }
 
         case NANOARROW_TYPE_STRUCT: {
+          TimestampChildren children;
+          if (!getTimestampChildren(schemaView, array, logicalType, true, false, children)) {
+            return nullptr;
+          }
           if (useNumpy) {
-            converter = std::make_shared<sf::NumpyTwoFieldTimeStampNTZConverter>(array, &schemaView,
-                                                                                 scale, context);
+            converter = std::make_shared<sf::NumpyTwoFieldTimeStampNTZConverter>(
+                array, children.epoch, children.fraction, scale, context);
           } else {
-            converter = std::make_shared<sf::TwoFieldTimeStampNTZConverter>(array, &schemaView,
-                                                                            scale, context);
+            converter = std::make_shared<sf::TwoFieldTimeStampNTZConverter>(
+                array, children.epoch, children.fraction, scale, context);
           }
           break;
         }
 
         default: {
           std::string errorInfo = Logger::formatString(
-              "[Snowflake Exception] unknown arrow internal data type(%d) "
+              "[Snowflake Exception] unknown arrow internal data type(%s) "
               "for TIMESTAMP_NTZ data",
               NANOARROW_TYPE_ENUM_STRING[schemaView.type]);
-          logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+          logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
           PyErr_SetString(PyExc_Exception, errorInfo.c_str());
           break;
         }
@@ -243,8 +306,9 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
     }
 
     case SnowflakeType::Type::TIMESTAMP_LTZ: {
-      int scale = 9;
-      if (metadata != nullptr && !readIntegerMetadata(metadata, "scale", scale)) return nullptr;
+      constexpr char logicalType[] = "TIMESTAMP_LTZ";
+      int scale;
+      if (!readTemporalScale(metadata, logicalType, scale)) return nullptr;
       switch (schemaView.type) {
         case NANOARROW_TYPE_INT64: {
           converter = std::make_shared<sf::OneFieldTimeStampLTZConverter>(array, scale, context);
@@ -252,17 +316,21 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
         }
 
         case NANOARROW_TYPE_STRUCT: {
-          converter = std::make_shared<sf::TwoFieldTimeStampLTZConverter>(array, &schemaView, scale,
-                                                                          context);
+          TimestampChildren children;
+          if (!getTimestampChildren(schemaView, array, logicalType, true, false, children)) {
+            return nullptr;
+          }
+          converter = std::make_shared<sf::TwoFieldTimeStampLTZConverter>(
+              array, children.epoch, children.fraction, scale, context);
           break;
         }
 
         default: {
           std::string errorInfo = Logger::formatString(
-              "[Snowflake Exception] unknown arrow internal data type(%d) "
+              "[Snowflake Exception] unknown arrow internal data type(%s) "
               "for TIMESTAMP_LTZ data",
               NANOARROW_TYPE_ENUM_STRING[schemaView.type]);
-          logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+          logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
           PyErr_SetString(PyExc_Exception, errorInfo.c_str());
           break;
         }
@@ -271,38 +339,31 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
     }
 
     case SnowflakeType::Type::TIMESTAMP_TZ: {
-      int scale = 9;
+      constexpr char logicalType[] = "TIMESTAMP_TZ";
+      int scale;
       int byteLength = 16;
-      if (metadata != nullptr &&
-          (!readIntegerMetadata(metadata, "scale", scale) ||
-           // The child of a structured type may omit byteLength.
-           !readIntegerMetadata(metadata, "byteLength", byteLength, true))) {
+      if (!readTemporalScale(metadata, logicalType, scale) ||
+          // The child of a structured type may omit byteLength.
+          !readIntegerMetadata(metadata, "byteLength", byteLength, true)) {
         return nullptr;
       }
-      switch (byteLength) {
-        case 8: {
-          converter = std::make_shared<sf::TwoFieldTimeStampTZConverter>(array, &schemaView, scale,
-                                                                         context);
-          break;
-        }
-
-        case 16: {
-          converter = std::make_shared<sf::ThreeFieldTimeStampTZConverter>(array, &schemaView,
-                                                                           scale, context);
-          break;
-        }
-
-        default: {
-          std::string errorInfo = Logger::formatString(
-              "[Snowflake Exception] unknown arrow internal data type(%d) "
-              "for TIMESTAMP_TZ data",
-              NANOARROW_TYPE_ENUM_STRING[schemaView.type]);
-          logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
-          PyErr_SetString(PyExc_Exception, errorInfo.c_str());
-          break;
-        }
+      if (byteLength != 8 && byteLength != 16) {
+        PyErr_Format(PyExc_Exception, "[Snowflake Exception] unknown byteLength(%d) for TIMESTAMP_TZ",
+                     byteLength);
+        return nullptr;
       }
 
+      TimestampChildren children;
+      if (!getTimestampChildren(schemaView, array, logicalType, byteLength == 16, true, children)) {
+        return nullptr;
+      }
+      if (byteLength == 8) {
+        converter = std::make_shared<sf::TwoFieldTimeStampTZConverter>(
+            array, children.epoch, children.timezone, scale, context);
+      } else {
+        converter = std::make_shared<sf::ThreeFieldTimeStampTZConverter>(
+            array, children.epoch, children.fraction, children.timezone, scale, context);
+      }
       break;
     }
 
@@ -316,10 +377,10 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
           break;
         default: {
           std::string errorInfo = Logger::formatString(
-              "[Snowflake Exception] unknown arrow internal data type(%d) "
+              "[Snowflake Exception] unknown arrow internal data type(%s) "
               "for ARRAY data in %s",
               NANOARROW_TYPE_ENUM_STRING[schemaView.type], schemaView.schema->name);
-          logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+          logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
           PyErr_SetString(PyExc_Exception, errorInfo.c_str());
           break;
         }
@@ -340,7 +401,7 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
               "[Snowflake Exception] unknown arrow internal data type(%s) "
               "for MAP data in %s",
               NANOARROW_TYPE_ENUM_STRING[schemaView.type], schemaView.schema->name);
-          logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+          logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
           PyErr_SetString(PyExc_Exception, errorInfo.c_str());
           break;
         }
@@ -358,10 +419,10 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
           break;
         default: {
           std::string errorInfo = Logger::formatString(
-              "[Snowflake Exception] unknown arrow internal data type(%d) "
+              "[Snowflake Exception] unknown arrow internal data type(%s) "
               "for OBJECT data in %s",
               NANOARROW_TYPE_ENUM_STRING[schemaView.type], schemaView.schema->name);
-          logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+          logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
           PyErr_SetString(PyExc_Exception, errorInfo.c_str());
           break;
         }
@@ -421,10 +482,10 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
         }
         default: {
           std::string errorInfo = Logger::formatString(
-              "[Snowflake Exception] unknown arrow internal data type(%d) "
+              "[Snowflake Exception] unknown arrow internal data type(%s) "
               "for INTERVAL_DAY_TIME data in %s",
               NANOARROW_TYPE_ENUM_STRING[schemaView.type], schemaView.schema->name);
-          logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+          logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
           PyErr_SetString(PyExc_Exception, errorInfo.c_str());
           break;
         }
@@ -434,8 +495,9 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
 
     default: {
       std::string errorInfo =
-          Logger::formatString("[Snowflake Exception] unknown snowflake data type : %d", sfType);
-      logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+          Logger::formatString("[Snowflake Exception] unknown snowflake data type : %d",
+                               static_cast<int>(sfType));
+      logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
       PyErr_SetString(PyExc_Exception, errorInfo.c_str());
       break;
     }

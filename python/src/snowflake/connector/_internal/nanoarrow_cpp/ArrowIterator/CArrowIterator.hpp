@@ -20,7 +20,7 @@
     std::string errorInfo = Logger::formatString(format_string, ##__VA_ARGS__); \
     {                                                                           \
       py::PyUniqueLock gilGuard;                                                \
-      logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());           \
+      logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());     \
       PyErr_SetString(PyExc_Exception, errorInfo.c_str());                      \
     }                                                                          \
     return;                                                                     \
@@ -29,19 +29,22 @@
 #define SF_CHECK_ARROW_RC_AND_RETURN(arrow_status, ret_val, format_string, ...) \
   if (arrow_status != NANOARROW_OK) {                                           \
     std::string errorInfo = Logger::formatString(format_string, ##__VA_ARGS__); \
-    logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());             \
+    logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());       \
     PyErr_SetString(PyExc_Exception, errorInfo.c_str());                        \
     return ret_val;                                                             \
   }
 
 #define SF_CHECK_ARROW_RC_AND_RELEASE_ARROW_STREAM(arrow_status, stream, format_string, ...) \
   if (arrow_status != NANOARROW_OK) {                                                        \
-    std::string errorInfo = std::string(format_string) + std::string(", error info: ") +     \
-                            std::string(stream.get_last_error(&stream));                     \
-    std::string fullErrorInfo = Logger::formatString(errorInfo.c_str(), ##__VA_ARGS__);      \
-    logger->error(__FILE__, __func__, __LINE__, fullErrorInfo.c_str());                      \
-    PyErr_SetString(PyExc_Exception, fullErrorInfo.c_str());                                 \
-    stream.release(&stream);                                                                 \
+    std::string errorInfo = Logger::formatString(format_string, ##__VA_ARGS__);              \
+    const char* streamError = stream.get_last_error ? stream.get_last_error(&stream) : nullptr; \
+    if (streamError != nullptr) {                                                            \
+      errorInfo += ", error info: ";                                                         \
+      errorInfo += streamError;                                                              \
+    }                                                                                        \
+    logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());                    \
+    PyErr_SetString(PyExc_Exception, errorInfo.c_str());                                     \
+    if (stream.release) stream.release(&stream);                                            \
     return;                                                                                  \
   }
 

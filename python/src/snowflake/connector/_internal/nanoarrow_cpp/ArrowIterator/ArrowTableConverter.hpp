@@ -22,7 +22,15 @@ namespace sf {
  */
 class ArrowTableConverter {
  public:
-  enum class DecimalWidth { CheckBatch, FitsInt64, Preserve };
+  enum class DecimalWidth {
+    CheckBatch,
+    Collection,
+    FitsInt64,
+    Preserve,
+    DecimalForPandas,
+    NestedBatch,
+    NestedCollection,
+  };
 
   ArrowTableConverter(bool number_to_decimal, bool force_microsecond_precision, const std::string& timezone);
 
@@ -41,7 +49,8 @@ class ArrowTableConverter {
 
   void convertScaledFixedNumberColumn_nanoarrow(ArrowSchemaView* field, ArrowArrayView* columnArray, unsigned int scale);
 
-  void convertScaledFixedNumberColumnToDecimalColumn_nanoarrow(ArrowSchemaView* field, ArrowArrayView* columnArray, unsigned int scale);
+  void convertFixedNumberColumnToDecimal(ArrowSchemaView* field, ArrowArrayView* columnArray,
+                                         int precision, unsigned int scale);
 
   void convertScaledFixedNumberColumnToDoubleColumn_nanoarrow(ArrowSchemaView* field, ArrowArrayView* columnArray, unsigned int scale);
 

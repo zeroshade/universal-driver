@@ -198,6 +198,105 @@ def test_cython_row_converter_initialization_reports_metadata_errors():
     _run_cython_check_in_child(_check_cython_row_converter_initialization)
 
 
+@pytest.mark.parametrize("logical_type", ["TIME", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP_TZ"])
+@pytest.mark.parametrize("scale", [-1, 10])
+def test_cython_row_converter_rejects_invalid_temporal_scale(logical_type, scale):
+    metadata = {"logicalType": logical_type, "scale": str(scale)}
+    arrow_type = pa.int64()
+    if logical_type == "TIMESTAMP_TZ":
+        arrow_type = pa.struct([("epoch", pa.int64()), ("timezone", pa.int32())])
+        metadata["byteLength"] = "8"
+    field = pa.field("t", arrow_type, metadata=metadata)
+    batch = pa.record_batch([pa.array([None], type=arrow_type)], schema=pa.schema([field]))
+
+    with pytest.raises(InterfaceError, match=rf"invalid scale value {scale} for {logical_type}.*0-9"):
+        _rows(False, batch)
+
+
+def _check_cython_missing_logical_type():
+    item = pa.field("item", pa.int64(), metadata={"other": "metadata"})
+    field = pa.field("arr", pa.list_(item), metadata={"logicalType": "ARRAY"})
+    batch = pa.record_batch([pa.array([[1, 2, None]], type=field.type)], schema=pa.schema([field]))
+    stream = _export_batches(batch)
+    (actual,) = _table_iterator(stream, number_to_decimal=False)
+    assert actual.equals(batch, check_metadata=True)
+
+    field = pa.field("untyped", pa.decimal128(20, 0))
+    batch = pa.record_batch([pa.array([Decimal(1)], type=field.type)], schema=pa.schema([field]))
+    with pytest.raises(InterfaceError, match="missing 'logicalType'"):
+        _rows(False, batch)
+    stream = _export_batches(batch)
+    with pytest.raises(InterfaceError, match="missing 'logicalType'"):
+        collect_arrow_table(_table_iterator(stream, number_to_decimal=False))
+
+
+def test_cython_missing_logical_type_passes_through_list_items_only():
+    _run_cython_check_in_child(_check_cython_missing_logical_type)
+
+
+def test_cython_invalid_arrow_type_reports_type_and_literal_column_name(caplog):
+    field = pa.field("interval %d", pa.string(), metadata={"logicalType": "INTERVAL_DAY_TIME", "scale": "9"})
+    batch = pa.record_batch([pa.array(["1"], type=field.type)], schema=pa.schema([field]))
+    message = f"unknown arrow internal data type(NANOARROW_TYPE_STRING) for INTERVAL_DAY_TIME data in {field.name}"
+
+    with pytest.raises(InterfaceError, match=re.escape(message)):
+        _rows(False, batch)
+
+    assert message in caplog.text
+
+
+@pytest.mark.parametrize(
+    "logical_type, byte_length, fields, match",
+    [
+        ("TIMESTAMP_NTZ", None, [("epoch", "int64"), ("other", "int32")], "missing 'fraction'"),
+        ("TIMESTAMP_LTZ", None, [("epoch", "int32"), ("fraction", "int32")], "'epoch'.*must be int64"),
+        ("TIMESTAMP_TZ", "8", [("epoch", "int64"), ("other", "int32")], "missing 'timezone'"),
+        (
+            "TIMESTAMP_TZ",
+            "16",
+            [("epoch", "int64"), ("fraction", "int32"), ("timezone", "int32"), ("fraction", "int32")],
+            "duplicate 'fraction'",
+        ),
+    ],
+)
+def test_cython_structured_timestamp_rows_validate_required_fields(logical_type, byte_length, fields, match):
+    arrow_type = pa.struct([(name, pa.type_for_alias(physical_type)) for name, physical_type in fields])
+    metadata = {"logicalType": logical_type, "scale": "9"}
+    if byte_length is not None:
+        metadata["byteLength"] = byte_length
+    field = pa.field("t", arrow_type, metadata=metadata)
+    array = pa.StructArray.from_arrays(
+        [pa.array([0], type=child.type) for child in arrow_type], fields=list(arrow_type), mask=pa.array([True])
+    )
+    batch = pa.record_batch([array], schema=pa.schema([field]))
+
+    with pytest.raises(InterfaceError, match=match):
+        _rows(False, batch)
+
+
+def test_cython_compact_scale_seven_timestamp_rescales_to_output_unit():
+    field = pa.field("t", pa.int64(), metadata={"logicalType": "TIMESTAMP_NTZ", "scale": "7"})
+
+    def convert(coefficients, force_microseconds=False):
+        batch = pa.record_batch([pa.array(coefficients, type=field.type)], schema=pa.schema([field]))
+        stream = _export_batches(batch)
+        (converted,) = ArrowStreamTableIterator(
+            ctypes.addressof(stream), ArrowConverterContext(), force_microsecond_precision=force_microseconds
+        )
+        return converted.column(0)
+
+    coefficients = [10_000_000, -1, None]
+    micros = convert([*coefficients, INT64_MIN], force_microseconds=True)
+    assert micros.type == pa.timestamp("us")
+    assert micros.cast(pa.int64()).to_pylist() == [1_000_000, -1, None, INT64_MIN // 10]
+
+    nanos = convert(coefficients)
+    assert nanos.type == pa.timestamp("ns")
+    assert nanos.cast(pa.int64()).to_pylist() == [1_000_000_000, -100, None]
+    with pytest.raises(InterfaceError, match="nanoseconds overflows int64 range"):
+        convert([INT64_MIN])
+
+
 @pytest.mark.parametrize("decimal", [False, True], ids=["int64", "decimal128"])
 @pytest.mark.parametrize("use_numpy", [False, True], ids=["decimal-context", "numpy"])
 def test_cython_fixed_scaled_rows_ignore_decimal_context(decimal, use_numpy):
@@ -396,7 +495,7 @@ def test_scaled_simple_interval_is_rejected(use_core_arrow, path):
 
 
 @pytest.mark.parametrize("logical_type", ["FIXED", "INTERVAL_DAY_TIME"])
-def test_collect_nested_decimal_children_preserves_legacy_types(use_core_arrow, logical_type):
+def test_collect_nested_decimal_children_preserves_schema_and_values(use_core_arrow, logical_type):
     scalar = _fixed_batch([1], 0, decimal=True, precision=38)
     if logical_type == "INTERVAL_DAY_TIME":
         child = _interval_batch([1], SIMPLE_INTERVAL_PRECISION, decimal=True)
@@ -413,20 +512,23 @@ def test_collect_nested_decimal_children_preserves_legacy_types(use_core_arrow, 
     batches = [
         pa.record_batch([scalar.column(0), pa.array([value], type=nested_type)], schema=schema) for value in values
     ]
-    stream = _export_batches(*batches)
+    if logical_type == "INTERVAL_DAY_TIME" and not use_core_arrow:
+        stream = _export_batches(*batches)
+        small_batch, wide_batch = _table_iterator(stream, number_to_decimal=False)
+        small = small_batch.column("nested").values
+        assert small.type == pa.duration("ns")
+        assert small.cast(pa.int64()).to_pylist() == [1, None]
+        assert wide_batch.schema.field("nested").equals(nested_field, check_metadata=True)
+        assert wide_batch.column("nested").to_pylist() == values[1:]
 
+    stream = _export_batches(*batches)
     table = collect_arrow_table(
         create_table_iterator(ctypes.addressof(stream), context=ArrowConverterContext(), use_core_arrow=use_core_arrow)
     )
 
     assert table.column(0).type == pa.int64()
-    if logical_type == "INTERVAL_DAY_TIME" and not use_core_arrow:
-        expected = pa.ListArray.from_arrays([0, 2, 3], pa.array([1, None, wide - 2**64], type=pa.duration("ns")))
-        assert table.schema.field("nested").equals(nested_field.with_type(expected.type), check_metadata=True)
-        assert table.column("nested").combine_chunks().equals(expected)
-    else:
-        assert table.schema.field("nested").equals(nested_field, check_metadata=True)
-        assert table.column("nested").to_pylist() == values
+    assert table.schema.field("nested").equals(nested_field, check_metadata=True)
+    assert table.column("nested").to_pylist() == values
 
 
 @pytest.mark.parametrize("logical_type", ["FIXED", "INTERVAL_DAY_TIME"])
@@ -467,6 +569,31 @@ def test_nullable_unscaled_fixed_is_exact_in_pandas(use_core_arrow, value, path)
 
     converted = next(iterator) if path == "batch" else collect_arrow_table(iterator)
     assert converted.schema.field(0).type == pa.decimal128(20, 0)
+    assert converted.to_pandas()["n"].tolist() == [None if n is None else Decimal(n) for n in values]
+
+
+@pytest.mark.parametrize("path", ["batch", "value-before-null", "null-before-value"])
+@pytest.mark.parametrize("precision", [20, None], ids=["declared-precision", "default-precision"])
+def test_cython_nullable_unscaled_int64_fixed_is_exact_in_pandas(path, precision):
+    pytest.importorskip("pandas")
+    value = 2**53 + 1
+    values = [None, value] if path == "null-before-value" else [value, None]
+    parts = [values] if path == "batch" else [[n] for n in values]
+    metadata = {"logicalType": "FIXED", "scale": "0"}
+    if precision is not None:
+        metadata["precision"] = str(precision)
+    field = pa.field("n", pa.int64(), metadata=metadata)
+    batches = [pa.record_batch([pa.array(part, type=field.type)], schema=pa.schema([field])) for part in parts]
+
+    stream = _export_batches(*batches)
+    iterator = _table_iterator(stream, number_to_decimal=False)
+    try:
+        converted = next(iterator) if path == "batch" else collect_arrow_table(iterator)
+    finally:
+        del iterator
+
+    expected_field = field.with_type(pa.decimal128(precision or 38, 0))
+    assert converted.schema.field(0).equals(expected_field, check_metadata=True)
     assert converted.to_pandas()["n"].tolist() == [None if n is None else Decimal(n) for n in values]
 
 

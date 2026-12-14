@@ -1,13 +1,7 @@
 #ifndef PC_TIMESTAMPCONVERTER_HPP
 #define PC_TIMESTAMPCONVERTER_HPP
 
-#include <memory>
-
 #include "IColumnConverter.hpp"
-#include "Python/Common.hpp"
-#include "Python/Helpers.hpp"
-#include "Util/time.hpp"
-#include "logging.hpp"
 #include "nanoarrow.h"
 
 namespace sf {
@@ -49,8 +43,8 @@ class NumpyOneFieldTimeStampNTZConverter : public TimeStampBaseConverter {
 
 class TwoFieldTimeStampNTZConverter : public TimeStampBaseConverter {
  public:
-  explicit TwoFieldTimeStampNTZConverter(ArrowArrayView* array, ArrowSchemaView* schema,
-                                         int32_t scale, PyObject* context);
+  TwoFieldTimeStampNTZConverter(ArrowArrayView* array, ArrowArrayView* epoch,
+                                ArrowArrayView* fraction, int32_t scale, PyObject* context);
 
   PyObject* toPyObject(int64_t rowIndex) const override;
 
@@ -58,14 +52,12 @@ class TwoFieldTimeStampNTZConverter : public TimeStampBaseConverter {
   ArrowArrayView* m_array;
   ArrowArrayView* m_epoch;
   ArrowArrayView* m_fraction;
-
-  static Logger* logger;
 };
 
 class NumpyTwoFieldTimeStampNTZConverter : public TimeStampBaseConverter {
  public:
-  explicit NumpyTwoFieldTimeStampNTZConverter(ArrowArrayView* array, ArrowSchemaView* schema,
-                                              int32_t scale, PyObject* context);
+  NumpyTwoFieldTimeStampNTZConverter(ArrowArrayView* array, ArrowArrayView* epoch,
+                                     ArrowArrayView* fraction, int32_t scale, PyObject* context);
 
   PyObject* toPyObject(int64_t rowIndex) const override;
 
@@ -73,8 +65,6 @@ class NumpyTwoFieldTimeStampNTZConverter : public TimeStampBaseConverter {
   ArrowArrayView* m_array;
   ArrowArrayView* m_epoch;
   ArrowArrayView* m_fraction;
-
-  static Logger* logger;
 };
 
 class OneFieldTimeStampLTZConverter : public TimeStampBaseConverter {
@@ -89,8 +79,8 @@ class OneFieldTimeStampLTZConverter : public TimeStampBaseConverter {
 
 class TwoFieldTimeStampLTZConverter : public TimeStampBaseConverter {
  public:
-  explicit TwoFieldTimeStampLTZConverter(ArrowArrayView* array, ArrowSchemaView* schema,
-                                         int32_t scale, PyObject* context);
+  TwoFieldTimeStampLTZConverter(ArrowArrayView* array, ArrowArrayView* epoch,
+                                ArrowArrayView* fraction, int32_t scale, PyObject* context);
 
   PyObject* toPyObject(int64_t rowIndex) const override;
 
@@ -98,14 +88,12 @@ class TwoFieldTimeStampLTZConverter : public TimeStampBaseConverter {
   ArrowArrayView* m_array;
   ArrowArrayView* m_epoch;
   ArrowArrayView* m_fraction;
-
-  static Logger* logger;
 };
 
 class TwoFieldTimeStampTZConverter : public TimeStampBaseConverter {
  public:
-  explicit TwoFieldTimeStampTZConverter(ArrowArrayView* array, ArrowSchemaView* schema,
-                                        int32_t scale, PyObject* context);
+  TwoFieldTimeStampTZConverter(ArrowArrayView* array, ArrowArrayView* epoch,
+                               ArrowArrayView* timezone, int32_t scale, PyObject* context);
 
   PyObject* toPyObject(int64_t rowIndex) const override;
 
@@ -113,14 +101,13 @@ class TwoFieldTimeStampTZConverter : public TimeStampBaseConverter {
   ArrowArrayView* m_array;
   ArrowArrayView* m_epoch;
   ArrowArrayView* m_timezone;
-
-  static Logger* logger;
 };
 
 class ThreeFieldTimeStampTZConverter : public TimeStampBaseConverter {
  public:
-  explicit ThreeFieldTimeStampTZConverter(ArrowArrayView* array, ArrowSchemaView* schema,
-                                          int32_t scale, PyObject* context);
+  ThreeFieldTimeStampTZConverter(ArrowArrayView* array, ArrowArrayView* epoch,
+                                 ArrowArrayView* fraction, ArrowArrayView* timezone,
+                                 int32_t scale, PyObject* context);
 
   PyObject* toPyObject(int64_t rowIndex) const override;
 
@@ -129,8 +116,6 @@ class ThreeFieldTimeStampTZConverter : public TimeStampBaseConverter {
   ArrowArrayView* m_epoch;
   ArrowArrayView* m_fraction;
   ArrowArrayView* m_timezone;
-
-  static Logger* logger;
 };
 
 }  // namespace sf

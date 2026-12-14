@@ -10,7 +10,7 @@ namespace sf {
 Logger* ArrayConverter::logger = new Logger("snowflake.connector.ArrayConverter");
 
 void ArrayConverter::generateError(const std::string& msg) const {
-  logger->error(__FILE__, __func__, __LINE__, msg.c_str());
+  logger->error(__FILE__, __func__, __LINE__, "%s", msg.c_str());
   PyErr_SetString(PyExc_Exception, msg.c_str());
 }
 
@@ -21,8 +21,8 @@ ArrayConverter::ArrayConverter(ArrowSchemaView* schemaView, ArrowArrayView* arra
   if (schemaView->schema->n_children != 1) {
     std::string errorInfo = Logger::formatString(
         "[Snowflake Exception] invalid arrow schema for array items expected 1 "
-        "schema child, but got %d",
-        schemaView->schema->n_children);
+        "schema child, but got %lld",
+        static_cast<long long>(schemaView->schema->n_children));
     this->generateError(errorInfo);
     return;
   }

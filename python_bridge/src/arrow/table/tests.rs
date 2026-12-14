@@ -838,7 +838,7 @@ fn collect_timestamp_tz_with_mixed_byte_lengths() {
     let schema = compact.schema();
 
     let batches = TableConverter::new(false, false, Some("UTC".into()))
-        .convert_collected_batches(&schema, vec![compact, split])
+        .convert_collected_batches::<PlanError>(&schema, [Ok(compact), Ok(split)])
         .unwrap();
 
     assert_eq!(batches.len(), 2);

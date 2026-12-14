@@ -619,20 +619,43 @@ mod tests {
         let good = writer.into_inner().unwrap();
         // Cut inside the record batch body, past the end-of-stream marker.
         let truncated = good[..good.len() - 24].to_vec();
-        let parser = crate::chunks::ArrowChunkParser;
-
-        let downloader = ScriptedDownloader::new(vec![Ok(truncated.clone()), Ok(good)]);
-        let batches = download_and_parse(&downloader, parser.clone(), chunk(0), None)
-            .await
+        // A whole stream that stops after the schema: every byte is valid and
+        // only the advertised count shows the rows are missing.
+        let schema_only = StreamWriter::try_new(Vec::new(), &schema)
+            .unwrap()
+            .into_inner()
             .unwrap();
-        assert_eq!(*downloader.calls.lock().unwrap(), 2);
-        assert_eq!(batches, [batch]);
+        let parser = crate::chunks::ArrowChunkParser;
+        let rows = |row_count| ChunkDownloadData {
+            row_count,
+            ..chunk(0)
+        };
+
+        for damaged in [truncated.clone(), schema_only.clone()] {
+            let downloader = ScriptedDownloader::new(vec![Ok(damaged), Ok(good.clone())]);
+            let batches = download_and_parse(&downloader, parser.clone(), rows(Some(2)), None)
+                .await
+                .unwrap();
+            assert_eq!(*downloader.calls.lock().unwrap(), 2);
+            assert_eq!(batches, std::slice::from_ref(&batch));
+        }
 
         let downloader = ScriptedDownloader::new(vec![Ok(truncated.clone()), Ok(truncated)]);
-        download_and_parse(&downloader, parser, chunk(0), None)
+        download_and_parse(&downloader, parser.clone(), rows(Some(2)), None)
             .await
             .unwrap_err();
         assert_eq!(*downloader.calls.lock().unwrap(), 2);
+
+        // With no rows advertised, or no count, a schema-only stream is the
+        // whole chunk.
+        for row_count in [Some(0), None] {
+            let downloader = ScriptedDownloader::new(vec![Ok(schema_only.clone())]);
+            let batches = download_and_parse(&downloader, parser.clone(), rows(row_count), None)
+                .await
+                .unwrap();
+            assert_eq!(*downloader.calls.lock().unwrap(), 1);
+            assert_eq!(batches[0].num_rows(), 0);
+        }
     }
 
     fn chunk(index: usize) -> ChunkDownloadData {

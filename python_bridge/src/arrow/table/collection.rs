@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray};
-use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, SchemaRef};
+use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, SchemaRef};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use snafu::ResultExt;
@@ -22,14 +22,17 @@ pub(super) enum DecimalWidth {
 }
 
 impl DecimalWidth {
+    pub(super) fn requires_resolution(schema: &SchemaRef) -> bool {
+        schema
+            .fields()
+            .iter()
+            .any(|field| width_logical_type(field).is_some())
+    }
+
     pub(super) fn resolve(
         wire_schema: &SchemaRef,
         batches: &[RecordBatch],
     ) -> Result<Vec<Self>, PlanError> {
-        for batch in batches {
-            validate_fields(wire_schema, batch.schema_ref())?;
-        }
-
         let mut widths = Vec::new();
         if batches.is_empty() {
             return Ok(widths);
@@ -39,44 +42,56 @@ impl DecimalWidth {
                 continue;
             };
             widths.resize_with(index, Self::default);
-            widths.push(Self::resolve_column(logical, index, batches)?);
+            widths.push(Self::resolve_column(field, logical, index, batches)?);
         }
         Ok(widths)
     }
 
     fn resolve_column(
+        wire_field: &FieldRef,
         logical: &str,
         index: usize,
         batches: &[RecordBatch],
     ) -> Result<Self, PlanError> {
+        // Pandas promotes a concatenated nullable integer column to float64 even
+        // when its null and its unrepresentable coefficient are in different batches.
+        let nullable_unscaled = logical == "FIXED"
+            && wire_field.is_nullable()
+            && coefficient_scale(wire_field, logical) == Some(0)
+            && batches
+                .iter()
+                .any(|batch| batch.column(index).null_count() != 0);
+        if nullable_unscaled
+            && batches
+                .iter()
+                .any(|batch| fixed::exceeds_exact_float64_int(batch.column(index)))
+        {
+            return Ok(Self::Exact(fixed::unscaled_exact_field(wire_field, || {
+                batches
+                    .iter()
+                    .filter_map(|batch| decimal_precision(batch.column(index).data_type()))
+                    .max()
+                    .expect("a large coefficient has a numeric type")
+            })));
+        }
+
         let mut width = Self::PerBatch;
-        let mut has_null = None;
-        let mut nullable_decimal = None;
         for batch in batches {
             let field = &batch.schema_ref().fields()[index];
             let narrow_type = match field.data_type() {
                 DataType::Decimal128(_, scale) => {
-                    let array = batch.column(index).as_primitive::<Decimal128Type>();
-                    let can_narrow = if logical == "FIXED" {
-                        let Some(scale) = fixed::decimal_scale(field, *scale) else {
+                    if logical == "FIXED" {
+                        if fixed::decimal_scale(field, *scale).is_none() {
                             return Ok(Self::exact(field, index, batches));
-                        };
-                        let nullable_unscaled = scale == 0
-                            && field.is_nullable()
-                            && *has_null.get_or_insert_with(|| {
-                                batches
-                                    .iter()
-                                    .any(|batch| batch.column(index).null_count() != 0)
-                            });
-                        if nullable_unscaled {
-                            nullable_decimal.get_or_insert(field);
                         }
-                        fixed::decimal128_fits_table_int64(array, nullable_unscaled)
                     } else {
                         validate_day_time_decimal_scale(field.data_type())?;
-                        decimal128_fits_i64(array)
-                    };
-                    if !can_narrow {
+                    }
+                    if !nullable_unscaled
+                        && !decimal128_fits_i64(
+                            batch.column(index).as_primitive::<Decimal128Type>(),
+                        )
+                    {
                         return Ok(Self::exact(field, index, batches));
                     }
                     &DataType::Int64
@@ -94,23 +109,6 @@ impl DecimalWidth {
             }
         }
 
-        // The large value may be in an integer batch when another batch is Decimal128.
-        let limit = fixed::MAX_EXACT_FLOAT64_INT;
-        if let Some(field) = nullable_decimal
-            && batches.iter().any(|batch| {
-                batch
-                    .column(index)
-                    .as_primitive_opt::<Int64Type>()
-                    .is_some_and(|array| {
-                        array
-                            .iter()
-                            .flatten()
-                            .any(|n| !(-limit..=limit).contains(&n))
-                    })
-            })
-        {
-            return Ok(Self::exact(field, index, batches));
-        }
         Ok(width)
     }
 
@@ -132,7 +130,7 @@ impl DecimalWidth {
     }
 }
 
-fn validate_fields(expected: &SchemaRef, schema: &SchemaRef) -> Result<(), PlanError> {
+pub(super) fn validate_fields(expected: &SchemaRef, schema: &SchemaRef) -> Result<(), PlanError> {
     if Arc::ptr_eq(expected, schema) {
         return Ok(());
     }
@@ -226,7 +224,7 @@ pub(super) fn convert_exact(
     Ok((Arc::clone(output), Arc::new(decimals)))
 }
 
-fn decimal_precision(data_type: &DataType) -> Option<u8> {
+pub(super) fn decimal_precision(data_type: &DataType) -> Option<u8> {
     Some(match data_type {
         DataType::Decimal128(precision, _) => *precision,
         DataType::Int8 => 3,

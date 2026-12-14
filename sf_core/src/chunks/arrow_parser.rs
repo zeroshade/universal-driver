@@ -19,17 +19,27 @@ impl ParseChunk for ArrowChunkParser {
     fn parse_chunk(
         &self,
         data: Vec<u8>,
-        _expected_rows: Option<i32>,
+        expected_rows: Option<i32>,
     ) -> Result<Vec<RecordBatch>, ArrowError> {
+        let (schema, batches) = decode_ipc_in_place(data)?;
+        // A stream cut between record batches still decodes, so the advertised
+        // count is the only sign of the missing rows. An IPC error, so the
+        // chunk is downloaded once more.
+        if let Some(expected) = expected_rows.and_then(|rows| usize::try_from(rows).ok()) {
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            if rows != expected {
+                return Err(ArrowError::IpcError(format!(
+                    "Arrow chunk has {rows} rows but {expected} were advertised"
+                )));
+            }
+        }
         // A zero-row chunk still says what the columns are; as the first chunk
         // of a result with no inline payload it is the only place they come
         // from.
-        decode_ipc_in_place(data).map(|(schema, batches)| {
-            if batches.is_empty() {
-                vec![RecordBatch::new_empty(schema)]
-            } else {
-                batches
-            }
+        Ok(if batches.is_empty() {
+            vec![RecordBatch::new_empty(schema)]
+        } else {
+            batches
         })
     }
 }

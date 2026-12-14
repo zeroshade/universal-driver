@@ -10,6 +10,7 @@
 #include "FixedInt64.hpp"
 #include "Python/Common.hpp"
 #include "SnowflakeType.hpp"
+#include "Util/Metadata.hpp"
 #include "Util/time.hpp"
 
 namespace sf {
@@ -54,7 +55,7 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
                     "ArrowSchemaView: %s, error code: %d",
                     ArrowErrorMessage(&error), returnCode);
 
-  ArrowStringView snowflakeLogicalType;
+  ArrowStringView snowflakeLogicalType{};
   const char* metadata = columnSchema->metadata;
   returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("logicalType"),
                                      &snowflakeLogicalType);
@@ -63,40 +64,64 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
                     "from Arrow metadata, error code: %d",
                     returnCode);
 
-  SnowflakeType::Type st = SnowflakeType::snowflakeTypeFromString(
+  const bool nested = decimalWidth == DecimalWidth::NestedBatch ||
+                      decimalWidth == DecimalWidth::NestedCollection;
+  if (snowflakeLogicalType.data == nullptr) {
+    if (!nested) {
+      py::setPyError(PyExc_Exception, "[Snowflake Exception] missing 'logicalType' in Arrow metadata");
+    }
+    return;
+  }
+
+  const auto childWidth = decimalWidth == DecimalWidth::Collection ||
+                                  decimalWidth == DecimalWidth::NestedCollection
+                              ? DecimalWidth::NestedCollection
+                              : DecimalWidth::NestedBatch;
+  const auto st = SnowflakeType::snowflakeTypeFromString(
       std::string(snowflakeLogicalType.data, snowflakeLogicalType.size_bytes));
 
   switch (st) {
     case SnowflakeType::Type::FIXED: {
       const bool isDecimal = columnSchemaView.type == NANOARROW_TYPE_DECIMAL128;
       // Only top-level FIXED columns received the new Decimal128 wire representation.
-      if (isDecimal && decimalWidth == DecimalWidth::Preserve) break;
+      if (isDecimal && nested) break;
 
-      int scale = 0;
-      ArrowStringView scaleString = ArrowCharView(nullptr);
-      if (metadata != nullptr) {
-        returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("scale"),
-                                           &scaleString);
-        SF_CHECK_ARROW_RC(returnCode,
-                          "[Snowflake Exception] error getting 'scale' "
-                          "from Arrow metadata, error code: %d",
-                          returnCode);
-      }
+      int scale;
       if (isDecimal) {
         scale = columnSchemaView.decimal_scale;
+        ArrowStringView scaleString{};
+        returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("scale"), &scaleString);
+        SF_CHECK_ARROW_RC(returnCode,
+                          "[Snowflake Exception] error getting 'scale' from Arrow metadata, "
+                          "error code: %d",
+                          returnCode);
         if (!decimal128ScaleMatches(scaleString, scale)) break;
-        if (decimalWidth == DecimalWidth::CheckBatch) {
-          NullableInt64Precision pandas;
-          if (!decimal128CanNarrowToInt64(
-                  columnArray, scale == 0 && columnArray->null_count != 0 ? &pandas : nullptr)) {
-            break;
-          }
-        }
-      } else if (metadata != nullptr) {
-        scale = std::stoi(
-            std::string(scaleString.data, scaleString.size_bytes));
+      } else if (!internal::readIntegerMetadata(metadata, "scale", scale)) {
+        return;
       }
-      if (scale > 0) {
+
+      bool decimalForPandas = decimalWidth == DecimalWidth::DecimalForPandas;
+      if (decimalWidth == DecimalWidth::CheckBatch) {
+        const bool checkPandas = scale == 0 && columnArray->null_count != 0;
+        NullableInt64Precision pandas;
+        if (isDecimal) {
+          const bool fits = decimal128CanNarrowToInt64(columnArray, checkPandas ? &pandas : nullptr);
+          if (!fits && !pandas.requiresDecimal()) break;
+        } else if (checkPandas && columnSchemaView.type == NANOARROW_TYPE_INT64) {
+          pandas.observeInt64(columnArray);
+        }
+        decimalForPandas = pandas.requiresDecimal();
+      }
+      if (decimalForPandas) {
+        int precision = 38;
+        if (!internal::readIntegerMetadata(metadata, "precision", precision, true)) return;
+        if (precision < 1 || precision > 38) {
+          py::setPyError(PyExc_Exception,
+                         "[Snowflake Exception] FIXED Decimal128 precision must be between 1 and 38");
+          return;
+        }
+        convertFixedNumberColumnToDecimal(&columnSchemaView, columnArray, precision, 0);
+      } else if (scale > 0) {
         convertScaledFixedNumberColumn_nanoarrow(&columnSchemaView,
                                                  columnArray, scale);
       } else if (isDecimal) {
@@ -128,12 +153,12 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
                 PyExc_Exception,
                 Logger::formatString(
                     "[Snowflake Exception] invalid arrow schema for array "
-                    "items: expected 1 child, got %d",
-                    columnSchemaView.schema->n_children).c_str());
+                    "items: expected 1 child, got %lld",
+                    static_cast<long long>(columnSchemaView.schema->n_children)).c_str());
             break;
           }
           convertIfNeeded(columnSchemaView.schema->children[0],
-                          columnArray->children[0], DecimalWidth::Preserve);
+                          columnArray->children[0], childWidth);
           break;
         }
         default:
@@ -158,8 +183,8 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
                 PyExc_Exception,
                 Logger::formatString(
                     "[Snowflake Exception] invalid arrow schema for map "
-                    "entries: expected 1 child, got %d",
-                    columnSchemaView.schema->n_children).c_str());
+                    "entries: expected 1 child, got %lld",
+                    static_cast<long long>(columnSchemaView.schema->n_children)).c_str());
             break;
           }
           ArrowSchema* entries = columnSchemaView.schema->children[0];
@@ -168,14 +193,14 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
                 PyExc_Exception,
                 Logger::formatString(
                     "[Snowflake Exception] invalid arrow schema for map "
-                    "key/value: expected 2 entries, got %d",
-                    entries->n_children).c_str());
+                    "key/value: expected 2 entries, got %lld",
+                    static_cast<long long>(entries->n_children)).c_str());
             break;
           }
           convertIfNeeded(entries->children[0],
-                          columnArray->children[0]->children[0], DecimalWidth::Preserve);
+                          columnArray->children[0]->children[0], childWidth);
           convertIfNeeded(entries->children[1],
-                          columnArray->children[0]->children[1], DecimalWidth::Preserve);
+                          columnArray->children[0]->children[1], childWidth);
           break;
         }
         default:
@@ -197,7 +222,7 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
         case NANOARROW_TYPE_STRUCT:
           for (int i = 0; i < columnSchemaView.schema->n_children; i++) {
             convertIfNeeded(columnSchemaView.schema->children[i],
-                            columnArray->children[i], DecimalWidth::Preserve);
+                            columnArray->children[i], childWidth);
           }
           break;
         default:
@@ -222,8 +247,11 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
                   columnSchemaView.decimal_scale).c_str());
           return;
         }
-        // Nested intervals retain the legacy duration schema, independent of batch contents.
-        if (decimalWidth == DecimalWidth::CheckBatch) {
+        // A collected list, map or struct needs the same child type in every batch.
+        if (decimalWidth == DecimalWidth::NestedCollection) break;
+        if (decimalWidth == DecimalWidth::NestedBatch) {
+          if (!decimal128CanNarrowToInt64(columnArray)) break;
+        } else if (decimalWidth == DecimalWidth::CheckBatch) {
           ArrowStringView precision{};
           returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("precision"),
                                              &precision);
@@ -236,36 +264,16 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
           }
         }
       }
-      int scale = 9;
-      if (metadata != nullptr) {
-        ArrowStringView scaleString = ArrowCharView(nullptr);
-        returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("scale"),
-                                           &scaleString);
-        SF_CHECK_ARROW_RC(returnCode,
-                          "[Snowflake Exception] error getting 'scale', "
-                          "error code: %d",
-                          returnCode);
-        scale = std::stoi(
-            std::string(scaleString.data, scaleString.size_bytes));
-      }
+      int scale;
+      if (!internal::readIntegerMetadata(metadata, "scale", scale)) return;
       convertIntervalDayTimeColumn_nanoarrow(&columnSchemaView, columnArray,
                                              scale);
       break;
     }
 
     case SnowflakeType::Type::TIME: {
-      int scale = 9;
-      if (metadata != nullptr) {
-        ArrowStringView scaleString = ArrowCharView(nullptr);
-        returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("scale"),
-                                           &scaleString);
-        SF_CHECK_ARROW_RC(returnCode,
-                          "[Snowflake Exception] error getting 'scale', "
-                          "error code: %d",
-                          returnCode);
-        scale = std::stoi(
-            std::string(scaleString.data, scaleString.size_bytes));
-      }
+      int scale;
+      if (!internal::readIntegerMetadata(metadata, "scale", scale)) return;
       if (scale < 0 || scale > 9) {
         py::setPyError(
             PyExc_Exception,
@@ -280,18 +288,8 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
     }
 
     case SnowflakeType::Type::TIMESTAMP_NTZ: {
-      int scale = 9;
-      if (metadata != nullptr) {
-        ArrowStringView scaleString = ArrowCharView(nullptr);
-        returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("scale"),
-                                           &scaleString);
-        SF_CHECK_ARROW_RC(returnCode,
-                          "[Snowflake Exception] error getting 'scale', "
-                          "error code: %d",
-                          returnCode);
-        scale = std::stoi(
-            std::string(scaleString.data, scaleString.size_bytes));
-      }
+      int scale;
+      if (!internal::readIntegerMetadata(metadata, "scale", scale)) return;
       if (scale < 0 || scale > 9) {
         py::setPyError(
             PyExc_Exception,
@@ -306,18 +304,8 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
     }
 
     case SnowflakeType::Type::TIMESTAMP_LTZ: {
-      int scale = 9;
-      if (metadata != nullptr) {
-        ArrowStringView scaleString = ArrowCharView(nullptr);
-        returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("scale"),
-                                           &scaleString);
-        SF_CHECK_ARROW_RC(returnCode,
-                          "[Snowflake Exception] error getting 'scale', "
-                          "error code: %d",
-                          returnCode);
-        scale = std::stoi(
-            std::string(scaleString.data, scaleString.size_bytes));
-      }
+      int scale;
+      if (!internal::readIntegerMetadata(metadata, "scale", scale)) return;
       if (scale < 0 || scale > 9) {
         py::setPyError(
             PyExc_Exception,
@@ -333,31 +321,11 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
     }
 
     case SnowflakeType::Type::TIMESTAMP_TZ: {
-      int scale = 9;
+      int scale;
       int byteLength = 16;
-      if (metadata != nullptr) {
-        ArrowStringView scaleString = ArrowCharView(nullptr);
-        ArrowStringView byteLengthString = ArrowCharView(nullptr);
-        returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("scale"),
-                                           &scaleString);
-        SF_CHECK_ARROW_RC(returnCode,
-                          "[Snowflake Exception] error getting 'scale', "
-                          "error code: %d",
-                          returnCode);
-        returnCode = ArrowMetadataGetValue(metadata,
-                                           ArrowCharView("byteLength"),
-                                           &byteLengthString);
-        SF_CHECK_ARROW_RC(returnCode,
-                          "[Snowflake Exception] error getting 'byteLength', "
-                          "error code: %d",
-                          returnCode);
-        scale = std::stoi(
-            std::string(scaleString.data, scaleString.size_bytes));
-        if (byteLengthString.data != nullptr) {
-          byteLength = std::stoi(
-              std::string(byteLengthString.data,
-                          byteLengthString.size_bytes));
-        }
+      if (!internal::readIntegerMetadata(metadata, "scale", scale) ||
+          !internal::readIntegerMetadata(metadata, "byteLength", byteLength, true)) {
+        return;
       }
       if (scale < 0 || scale > 9) {
         py::setPyError(
@@ -377,7 +345,8 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
       py::setPyError(
           PyExc_Exception,
           Logger::formatString(
-              "[Snowflake Exception] unknown Snowflake type: %s",
+              "[Snowflake Exception] unknown Snowflake type: %.*s",
+              static_cast<int>(snowflakeLogicalType.size_bytes),
               snowflakeLogicalType.data).c_str());
   }
 }
@@ -449,81 +418,73 @@ void ArrowTableConverter::convertScaledFixedNumberColumn_nanoarrow(
     ArrowSchemaView* field, ArrowArrayView* columnArray,
     unsigned int scale) {
   if (m_convert_number_to_decimal) {
-    convertScaledFixedNumberColumnToDecimalColumn_nanoarrow(field, columnArray,
-                                                           scale);
+    convertFixedNumberColumnToDecimal(field, columnArray, 38, scale);
   } else {
     convertScaledFixedNumberColumnToDoubleColumn_nanoarrow(field, columnArray,
                                                           scale);
   }
 }
 
-void ArrowTableConverter::convertScaledFixedNumberColumnToDecimalColumn_nanoarrow(
-    ArrowSchemaView* field, ArrowArrayView* columnArray,
-    unsigned int scale) {
-  int returnCode = 0;
+void ArrowTableConverter::convertFixedNumberColumnToDecimal(
+    ArrowSchemaView* field, ArrowArrayView* columnArray, int precision, unsigned int scale) {
+  const bool isDecimal = columnArray->storage_type == NANOARROW_TYPE_DECIMAL128;
+  if (scale == 0 && isDecimal && field->decimal_precision == precision) return;
+
   nanoarrow::UniqueSchema newUniqueField;
-  nanoarrow::UniqueArray newUniqueArray;
-  ArrowSchema* newSchema = newUniqueField.get();
-  ArrowArray* newArray = newUniqueArray.get();
-  ArrowError error;
-
-  ArrowSchemaInit(newSchema);
-  newSchema->flags &= (field->schema->flags & ARROW_FLAG_NULLABLE);
-  returnCode = ArrowSchemaSetTypeDecimal(newSchema, NANOARROW_TYPE_DECIMAL128,
-                                         38, scale);
-  SF_CHECK_ARROW_RC(returnCode,
-                    "[Snowflake Exception] error setting schema type "
-                    "decimal, error code: %d",
-                    returnCode);
-  returnCode = ArrowSchemaSetName(newSchema, field->schema->name);
-  SF_CHECK_ARROW_RC(returnCode,
-                    "[Snowflake Exception] error setting schema name, "
-                    "error code: %d",
-                    returnCode);
-
-  if (columnArray->storage_type == NANOARROW_TYPE_DECIMAL128) {
-    // The mantissas already have the required layout; only the field needs rewriting.
-    field->schema->release(field->schema);
-    ArrowSchemaMove(newSchema, field->schema);
-    return;
-  }
-
-  returnCode = ArrowArrayInitFromSchema(newArray, newSchema, &error);
-  SF_CHECK_ARROW_RC(returnCode,
-                    "[Snowflake Exception] error initializing array from "
-                    "schema: %s, error code: %d",
-                    ArrowErrorMessage(&error), returnCode);
-  returnCode = ArrowArrayStartAppending(newArray);
-  SF_CHECK_ARROW_RC(returnCode,
-                    "[Snowflake Exception] error starting array appending, "
-                    "error code: %d",
-                    returnCode);
-
-  for (int64_t rowIdx = 0; rowIdx < columnArray->array->length; rowIdx++) {
-    if (ArrowArrayViewIsNull(columnArray, rowIdx)) {
-      returnCode = ArrowArrayAppendNull(newArray, 1);
-    } else {
-      auto originalVal = ArrowArrayViewGetIntUnsafe(columnArray, rowIdx);
-      ArrowDecimal arrowDecimal;
-      ArrowDecimalInit(&arrowDecimal, 128, 38, scale);
-      ArrowDecimalSetInt(&arrowDecimal, originalVal);
-      returnCode = ArrowArrayAppendDecimal(newArray, &arrowDecimal);
-    }
+  ArrowSchema* newSchema = field->schema;
+  // Only the scaled conversion drops the original field metadata.
+  if (scale != 0) {
+    newSchema = newUniqueField.get();
+    ArrowSchemaInit(newSchema);
+    newSchema->flags &= (field->schema->flags & ARROW_FLAG_NULLABLE);
+    int returnCode = ArrowSchemaSetName(newSchema, field->schema->name);
     SF_CHECK_ARROW_RC(returnCode,
-                      "[Snowflake Exception] error appending decimal value, "
-                      "error code: %d",
+                      "[Snowflake Exception] error setting schema name, error code: %d",
                       returnCode);
   }
-
-  returnCode = ArrowArrayFinishBuildingDefault(newArray, &error);
+  int returnCode = ArrowSchemaSetTypeDecimal(newSchema, NANOARROW_TYPE_DECIMAL128, precision, scale);
   SF_CHECK_ARROW_RC(returnCode,
-                    "[Snowflake Exception] error finishing array: %s, "
-                    "error code: %d",
-                    ArrowErrorMessage(&error), returnCode);
-  field->schema->release(field->schema);
-  ArrowSchemaMove(newSchema, field->schema);
-  columnArray->array->release(columnArray->array);
-  ArrowArrayMove(newArray, columnArray->array);
+                    "[Snowflake Exception] error setting schema type decimal, error code: %d",
+                    returnCode);
+
+  // Decimal128 coefficients already have the required layout.
+  if (!isDecimal) {
+    nanoarrow::UniqueArray newUniqueArray;
+    ArrowArray* newArray = newUniqueArray.get();
+    returnCode = ArrowArrayInitFromType(newArray, NANOARROW_TYPE_DECIMAL128);
+    SF_CHECK_ARROW_RC(returnCode,
+                      "[Snowflake Exception] error initializing decimal array, error code: %d",
+                      returnCode);
+    returnCode = ArrowArrayReserve(newArray, columnArray->length);
+    SF_CHECK_ARROW_RC(returnCode,
+                      "[Snowflake Exception] error reserving decimal values, error code: %d",
+                      returnCode);
+    ArrowDecimal value;
+    ArrowDecimalInit(&value, 128, precision, scale);
+    for (int64_t rowIdx = 0; rowIdx < columnArray->length; ++rowIdx) {
+      if (ArrowArrayViewIsNull(columnArray, rowIdx)) {
+        returnCode = ArrowArrayAppendNull(newArray, 1);
+      } else {
+        ArrowDecimalSetInt(&value, ArrowArrayViewGetIntUnsafe(columnArray, rowIdx));
+        returnCode = ArrowArrayAppendDecimal(newArray, &value);
+      }
+      SF_CHECK_ARROW_RC(returnCode,
+                        "[Snowflake Exception] error appending decimal value, error code: %d",
+                        returnCode);
+    }
+    ArrowError error;
+    returnCode = ArrowArrayFinishBuildingDefault(newArray, &error);
+    SF_CHECK_ARROW_RC(returnCode,
+                      "[Snowflake Exception] error finishing array: %s, error code: %d",
+                      ArrowErrorMessage(&error), returnCode);
+    columnArray->array->release(columnArray->array);
+    ArrowArrayMove(newArray, columnArray->array);
+  }
+
+  if (scale != 0) {
+    field->schema->release(field->schema);
+    ArrowSchemaMove(newSchema, field->schema);
+  }
 }
 
 void ArrowTableConverter::convertScaledFixedNumberColumnToDoubleColumn_nanoarrow(
@@ -895,12 +856,24 @@ void ArrowTableConverter::convertTimestampColumn_nanoarrow(
                           returnCode);
       }
     } else if (field->type == NANOARROW_TYPE_INT64) {
+      const bool microseconds = timeunit == NANOARROW_TIME_UNIT_MICRO;
+      const int64_t factor = internal::powTenSB4[microseconds ? scale - 6 : 9 - scale];
       for (int64_t rowIdx = 0; rowIdx < columnArray->array->length; rowIdx++) {
         if (ArrowArrayViewIsNull(columnArray, rowIdx)) {
           returnCode = ArrowArrayAppendNull(newArray, 1);
         } else {
-          int64_t val = ArrowArrayViewGetIntUnsafe(columnArray, rowIdx) *
-                        sf::internal::powTenSB4[9 - scale];
+          int64_t val = ArrowArrayViewGetIntUnsafe(columnArray, rowIdx);
+          if (microseconds) {
+            val = val / factor - (val % factor < 0);
+          } else {
+            if (val > INT64_MAX / factor || val < INT64_MIN / factor) {
+              py::setPyError(PyExc_OverflowError,
+                             "The timestamp in nanoseconds overflows int64 range. Pass "
+                             "force_microsecond_precision=True to use microseconds instead.");
+              return;
+            }
+            val *= factor;
+          }
           returnCode = ArrowArrayAppendInt(newArray, val);
         }
         SF_CHECK_ARROW_RC(returnCode,

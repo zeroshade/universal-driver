@@ -1,11 +1,8 @@
 #include "TimeStampConverter.hpp"
 
 #include <cstdint>
-#include <cstring>
-#include <memory>
 #include <type_traits>
 
-#include "Python/Helpers.hpp"
 #include "Util/time.hpp"
 
 template <typename T>
@@ -40,17 +37,6 @@ struct FormatArgs3 {
 };
 
 namespace sf {
-
-Logger* TwoFieldTimeStampNTZConverter::logger =
-    new Logger("snowflake.connector.TwoFieldTimeStampNTZConverter");
-Logger* NumpyTwoFieldTimeStampNTZConverter::logger =
-    new Logger("snowflake.connector.NumpyTwoFieldTimeStampNTZConverter");
-Logger* TwoFieldTimeStampLTZConverter::logger =
-    new Logger("snowflake.connector.TwoFieldTimeStampLTZConverter");
-Logger* TwoFieldTimeStampTZConverter::logger =
-    new Logger("snowflake.connector.TwoFieldTimeStampTZConverter");
-Logger* ThreeFieldTimeStampTZConverter::logger =
-    new Logger("snowflake.connector.ThreeFieldTimeStampTZConverter");
 
 TimeStampBaseConverter::TimeStampBaseConverter(PyObject* context, int32_t scale)
     : m_context(context), m_scale(scale) {}
@@ -90,30 +76,10 @@ PyObject* NumpyOneFieldTimeStampNTZConverter::toPyObject(int64_t rowIndex) const
                              m_scale);
 }
 
-TwoFieldTimeStampNTZConverter::TwoFieldTimeStampNTZConverter(ArrowArrayView* array,
-                                                             ArrowSchemaView* schema, int32_t scale,
-                                                             PyObject* context)
-    : TimeStampBaseConverter(context, scale), m_array(array) {
-  if (schema->schema->n_children != 2) {
-    std::string errorInfo = Logger::formatString(
-        "[Snowflake Exception] arrow schema field number does not match, "
-        "expected 2 but got %d instead",
-        schema->schema->n_children);
-    logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
-    PyErr_SetString(PyExc_Exception, errorInfo.c_str());
-    return;
-  }
-  for (int i = 0; i < schema->schema->n_children; i += 1) {
-    ArrowSchema* c_schema = schema->schema->children[i];
-    if (std::strcmp(c_schema->name, internal::FIELD_NAME_EPOCH.c_str()) == 0) {
-      m_epoch = m_array->children[i];
-    } else if (std::strcmp(c_schema->name, internal::FIELD_NAME_FRACTION.c_str()) == 0) {
-      m_fraction = m_array->children[i];
-    } else {
-      // do nothing
-    }
-  }
-}
+TwoFieldTimeStampNTZConverter::TwoFieldTimeStampNTZConverter(
+    ArrowArrayView* array, ArrowArrayView* epoch, ArrowArrayView* fraction, int32_t scale,
+    PyObject* context)
+    : TimeStampBaseConverter(context, scale), m_array(array), m_epoch(epoch), m_fraction(fraction) {}
 
 PyObject* TwoFieldTimeStampNTZConverter::toPyObject(int64_t rowIndex) const {
   if (ArrowArrayViewIsNull(m_array, rowIndex)) {
@@ -132,31 +98,10 @@ PyObject* TwoFieldTimeStampNTZConverter::toPyObject(int64_t rowIndex) const {
 #endif
 }
 
-NumpyTwoFieldTimeStampNTZConverter::NumpyTwoFieldTimeStampNTZConverter(ArrowArrayView* array,
-                                                                       ArrowSchemaView* schema,
-                                                                       int32_t scale,
-                                                                       PyObject* context)
-    : TimeStampBaseConverter(context, scale), m_array(array) {
-  if (schema->schema->n_children != 2) {
-    std::string errorInfo = Logger::formatString(
-        "[Snowflake Exception] arrow schema field number does not match, "
-        "expected 2 but got %d instead",
-        schema->schema->n_children);
-    logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
-    PyErr_SetString(PyExc_Exception, errorInfo.c_str());
-    return;
-  }
-  for (int i = 0; i < schema->schema->n_children; i += 1) {
-    ArrowSchema* c_schema = schema->schema->children[i];
-    if (std::strcmp(c_schema->name, internal::FIELD_NAME_EPOCH.c_str()) == 0) {
-      m_epoch = m_array->children[i];
-    } else if (std::strcmp(c_schema->name, internal::FIELD_NAME_FRACTION.c_str()) == 0) {
-      m_fraction = m_array->children[i];
-    } else {
-      // do nothing
-    }
-  }
-}
+NumpyTwoFieldTimeStampNTZConverter::NumpyTwoFieldTimeStampNTZConverter(
+    ArrowArrayView* array, ArrowArrayView* epoch, ArrowArrayView* fraction, int32_t scale,
+    PyObject* context)
+    : TimeStampBaseConverter(context, scale), m_array(array), m_epoch(epoch), m_fraction(fraction) {}
 
 PyObject* NumpyTwoFieldTimeStampNTZConverter::toPyObject(int64_t rowIndex) const {
   if (ArrowArrayViewIsNull(m_array, rowIndex)) {
@@ -190,30 +135,10 @@ PyObject* OneFieldTimeStampLTZConverter::toPyObject(int64_t rowIndex) const {
 #endif
 }
 
-TwoFieldTimeStampLTZConverter::TwoFieldTimeStampLTZConverter(ArrowArrayView* array,
-                                                             ArrowSchemaView* schema, int32_t scale,
-                                                             PyObject* context)
-    : TimeStampBaseConverter(context, scale), m_array(array) {
-  if (schema->schema->n_children != 2) {
-    std::string errorInfo = Logger::formatString(
-        "[Snowflake Exception] arrow schema field number does not match, "
-        "expected 2 but got %d instead",
-        schema->schema->n_children);
-    logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
-    PyErr_SetString(PyExc_Exception, errorInfo.c_str());
-    return;
-  }
-  for (int i = 0; i < schema->schema->n_children; i += 1) {
-    ArrowSchema* c_schema = schema->schema->children[i];
-    if (std::strcmp(c_schema->name, internal::FIELD_NAME_EPOCH.c_str()) == 0) {
-      m_epoch = m_array->children[i];
-    } else if (std::strcmp(c_schema->name, internal::FIELD_NAME_FRACTION.c_str()) == 0) {
-      m_fraction = m_array->children[i];
-    } else {
-      // do nothing
-    }
-  }
-}
+TwoFieldTimeStampLTZConverter::TwoFieldTimeStampLTZConverter(
+    ArrowArrayView* array, ArrowArrayView* epoch, ArrowArrayView* fraction, int32_t scale,
+    PyObject* context)
+    : TimeStampBaseConverter(context, scale), m_array(array), m_epoch(epoch), m_fraction(fraction) {}
 
 PyObject* TwoFieldTimeStampLTZConverter::toPyObject(int64_t rowIndex) const {
   if (ArrowArrayViewIsNull(m_array, rowIndex)) {
@@ -232,30 +157,10 @@ PyObject* TwoFieldTimeStampLTZConverter::toPyObject(int64_t rowIndex) const {
 #endif
 }
 
-TwoFieldTimeStampTZConverter::TwoFieldTimeStampTZConverter(ArrowArrayView* array,
-                                                           ArrowSchemaView* schema, int32_t scale,
-                                                           PyObject* context)
-    : TimeStampBaseConverter(context, scale), m_array(array) {
-  if (schema->schema->n_children != 2) {
-    std::string errorInfo = Logger::formatString(
-        "[Snowflake Exception] arrow schema field number does not match, "
-        "expected 2 but got %d instead",
-        schema->schema->n_children);
-    logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
-    PyErr_SetString(PyExc_Exception, errorInfo.c_str());
-    return;
-  }
-  for (int i = 0; i < schema->schema->n_children; i += 1) {
-    ArrowSchema* c_schema = schema->schema->children[i];
-    if (std::strcmp(c_schema->name, internal::FIELD_NAME_EPOCH.c_str()) == 0) {
-      m_epoch = m_array->children[i];
-    } else if (std::strcmp(c_schema->name, internal::FIELD_NAME_TIME_ZONE.c_str()) == 0) {
-      m_timezone = m_array->children[i];
-    } else {
-      // do nothing
-    }
-  }
-}
+TwoFieldTimeStampTZConverter::TwoFieldTimeStampTZConverter(
+    ArrowArrayView* array, ArrowArrayView* epoch, ArrowArrayView* timezone, int32_t scale,
+    PyObject* context)
+    : TimeStampBaseConverter(context, scale), m_array(array), m_epoch(epoch), m_timezone(timezone) {}
 
 PyObject* TwoFieldTimeStampTZConverter::toPyObject(int64_t rowIndex) const {
   if (ArrowArrayViewIsNull(m_array, rowIndex)) {
@@ -276,32 +181,14 @@ PyObject* TwoFieldTimeStampTZConverter::toPyObject(int64_t rowIndex) const {
 #endif
 }
 
-ThreeFieldTimeStampTZConverter::ThreeFieldTimeStampTZConverter(ArrowArrayView* array,
-                                                               ArrowSchemaView* schema,
-                                                               int32_t scale, PyObject* context)
-    : TimeStampBaseConverter(context, scale), m_array(array) {
-  if (schema->schema->n_children != 3) {
-    std::string errorInfo = Logger::formatString(
-        "[Snowflake Exception] arrow schema field number does not match, "
-        "expected 3 but got %d instead",
-        schema->schema->n_children);
-    logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
-    PyErr_SetString(PyExc_Exception, errorInfo.c_str());
-    return;
-  }
-  for (int i = 0; i < schema->schema->n_children; i += 1) {
-    ArrowSchema* c_schema = schema->schema->children[i];
-    if (std::strcmp(c_schema->name, internal::FIELD_NAME_EPOCH.c_str()) == 0) {
-      m_epoch = m_array->children[i];
-    } else if (std::strcmp(c_schema->name, internal::FIELD_NAME_TIME_ZONE.c_str()) == 0) {
-      m_timezone = m_array->children[i];
-    } else if (std::strcmp(c_schema->name, internal::FIELD_NAME_FRACTION.c_str()) == 0) {
-      m_fraction = m_array->children[i];
-    } else {
-      // do nothing
-    }
-  }
-}
+ThreeFieldTimeStampTZConverter::ThreeFieldTimeStampTZConverter(
+    ArrowArrayView* array, ArrowArrayView* epoch, ArrowArrayView* fraction, ArrowArrayView* timezone,
+    int32_t scale, PyObject* context)
+    : TimeStampBaseConverter(context, scale),
+      m_array(array),
+      m_epoch(epoch),
+      m_fraction(fraction),
+      m_timezone(timezone) {}
 
 PyObject* ThreeFieldTimeStampTZConverter::toPyObject(int64_t rowIndex) const {
   if (ArrowArrayViewIsNull(m_array, rowIndex)) {

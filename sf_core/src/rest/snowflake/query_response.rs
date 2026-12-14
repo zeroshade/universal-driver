@@ -684,15 +684,33 @@ impl Data {
                     tracing::error!("JSON result has rows but no rowtype or no inline rowset");
                     RowsetData::Incomplete
                 }
-                // The response says it carries rows and has nowhere they could
-                // be. `returned` counts this payload; `total` can be an
-                // uncapped count and is not evidence.
+                // The response says how many rows it carries and the inline
+                // rowset plus the remote chunks hold another number.
+                // `returned` counts this payload; `total` can be an uncapped
+                // count and is not evidence. A chunk without a usable count
+                // leaves the sum unknown.
                 (rowset, _, chunk_download_data)
-                    if self.returned.is_some_and(|rows| rows > 0)
-                        && rowset.as_ref().is_none_or(Vec::is_empty)
-                        && chunk_download_data.as_ref().is_none_or(Vec::is_empty) =>
+                    if self
+                        .returned
+                        .filter(|rows| *rows >= 0)
+                        .is_some_and(|returned| {
+                            let inline = rowset.as_ref().map_or(0, Vec::len);
+                            i64::try_from(inline)
+                                .ok()
+                                .and_then(|inline| {
+                                    chunk_download_data.iter().flatten().try_fold(
+                                        inline,
+                                        |rows, chunk| {
+                                            let count =
+                                                chunk.row_count.filter(|count| *count >= 0)?;
+                                            rows.checked_add(i64::from(count))
+                                        },
+                                    )
+                                })
+                                .is_some_and(|carried| carried != returned)
+                        }) =>
                 {
-                    tracing::error!("JSON result reports returned rows but carries none");
+                    tracing::error!("JSON result reports a row count its payload does not hold");
                     RowsetData::Incomplete
                 }
                 (Some(rowset), Some(rowtype), Some(chunk_download_data)) => {
@@ -1664,6 +1682,31 @@ mod tests {
                 "{payload}",
             );
         }
+        // Fewer rows than reported, inline or across zero-row chunks.
+        for payload in [
+            r#""returned": 2, "rowtype": [{"name": "C", "type": "text", "nullable": true}], "rowset": [["a"]]"#,
+            r#""returned": 2, "rowtype": [{"name": "C", "type": "text", "nullable": true}], "rowset": [],
+               "chunks": [{"url": "https://example.com/c", "rowCount": 0, "uncompressedSize": 5, "compressedSize": 5}]"#,
+        ] {
+            let json = format!(
+                r#"{{"data": {{"queryResultFormat": "json", {payload}}}, "success": true}}"#
+            );
+            let response: Response = serde_json::from_str(&json).unwrap();
+            assert!(
+                matches!(response.data.into_rowset_data(), RowsetData::Incomplete),
+                "{payload}",
+            );
+        }
+        // The count holds across the inline rowset and the remote chunks.
+        let json = r#"{"data": {"queryResultFormat": "json", "returned": 3,
+            "rowtype": [{"name": "C", "type": "text", "nullable": true}], "rowset": [["a"]],
+            "chunks": [{"url": "https://example.com/c", "rowCount": 2, "uncompressedSize": 5, "compressedSize": 5}]},
+            "success": true}"#;
+        let response: Response = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            response.data.into_rowset_data(),
+            RowsetData::JsonMultiChunk { .. }
+        ));
         // A zero or uncapped total alone is not evidence of missing rows.
         let json = r#"{"data": {"queryResultFormat": "json", "returned": 0, "total": 5,
             "rowtype": [{"name": "C", "type": "text", "nullable": true}], "rowset": []}, "success": true}"#;

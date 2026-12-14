@@ -155,7 +155,8 @@ class CArrowStreamTableIterator {
   CollectionState m_collectionState = CollectionState::Pending;
   using DecimalWidth = ArrowTableConverter::DecimalWidth;
   struct DecimalNarrowing {
-    DecimalWidth width = DecimalWidth::CheckBatch;
+    DecimalWidth width = DecimalWidth::Collection;
+    ArrowType physicalType = NANOARROW_TYPE_UNINITIALIZED;
     bool checkPandasPrecision = false;
     NullableInt64Precision pandasPrecision;
   };

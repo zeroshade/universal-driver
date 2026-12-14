@@ -23,9 +23,9 @@ DecFloatConverter::DecFloatConverter(ArrowArrayView& array, ArrowSchemaView& sch
   if (schema.schema->n_children != 2) {
     std::string errorInfo = Logger::formatString(
         "[Snowflake Exception] arrow schema field number does not match, "
-        "expected 2 but got %d instead",
-        schema.schema->n_children);
-    logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+        "expected 2 but got %lld instead",
+        static_cast<long long>(schema.schema->n_children));
+    logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
     PyErr_SetString(PyExc_Exception, errorInfo.c_str());
     return;
   }
@@ -45,7 +45,7 @@ DecFloatConverter::DecFloatConverter(ArrowArrayView& array, ArrowSchemaView& sch
         DecFloatConverter::FIELD_NAME_EXPONENT.c_str(),
         DecFloatConverter::FIELD_NAME_SIGNIFICAND.c_str(), schema.schema->children[0]->name,
         schema.schema->children[1]->name);
-    logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+    logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
     PyErr_SetString(PyExc_Exception, errorInfo.c_str());
     return;
   }
@@ -61,7 +61,7 @@ PyObject* DecFloatConverter::toPyObject(int64_t rowIndex) const {
     std::string errorInfo = Logger::formatString(
         "[Snowflake Exception] only precisions up to 38 supported. "
         "Please update to a newer version of the connector.");
-    logger->error(__FILE__, __func__, __LINE__, errorInfo.c_str());
+    logger->error(__FILE__, __func__, __LINE__, "%s", errorInfo.c_str());
     PyErr_SetString(PyExc_Exception, errorInfo.c_str());
     return nullptr;
   }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::ffi::c_longlong;
 
 use arrow::array::ArrayRef;
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field};
 use pyo3::exceptions::PyValueError;
 use pyo3::ffi::PyLong_FromLongLong;
 use pyo3::prelude::*;
@@ -13,7 +13,7 @@ use super::Column;
 use super::decode::PyMaterializer;
 use super::numpy::NumpyProvider;
 use crate::arrow::converters::util::{IntColumn, IntColumn64, py_decimal_from_coeff_exp, py_none};
-use crate::arrow::fixed_i64::{decimal128_fits_i64, decimal128_scale_matches};
+use crate::arrow::fixed_i64::decimal128_fits_i64;
 use crate::arrow::plan::SnowflakeFieldType;
 use crate::arrow::scaled_f64::scaled_f64;
 
@@ -55,29 +55,38 @@ fn py_long_from_i64<'py>(py: Python<'py>, value: i64) -> PyResult<Bound<'py, PyA
 pub(super) fn from_column(
     array: &ArrayRef,
     field_type: &SnowflakeFieldType,
-    logical_scale: Option<u32>,
+    field: Option<&Field>,
+    scale: i32,
     numpy: Arc<NumpyProvider>,
     use_numpy: bool,
     allow_decimal_narrowing: bool,
 ) -> PyResult<Column> {
-    let scale = logical_scale.unwrap_or_default();
+    let is_integer = is_i64_width(array);
+    if let DataType::Decimal128(_, actual_scale) = *array.data_type() {
+        if i32::from(actual_scale) != scale {
+            return Err(incompatible_scale(scale, actual_scale));
+        }
+    } else if is_integer
+        && let Some(actual_scale) = field.and_then(|field| field.metadata().get("scale"))
+        && actual_scale.parse::<i32>().ok() != Some(scale)
+    {
+        return Err(incompatible_scale(scale, actual_scale));
+    }
+
     let use_i64_fast_path = scale == 0 && !use_numpy;
-    if use_i64_fast_path && is_i64_width(array) {
+    if use_i64_fast_path && is_integer {
         return Ok(Column::NumberI64(NumberI64Column {
             values: IntColumn64::from_fixed(array, field_type)?,
         }));
     }
     let values = IntColumn::from_fixed(array, field_type)?;
-    let (can_narrow, decimal_scale) = match &values {
-        // Only trust the logical scale to select the integer path when it agrees with Arrow.
-        IntColumn::Decimal128(array) => (
+    let can_narrow = match &values {
+        IntColumn::Decimal128(array) => {
             allow_decimal_narrowing
                 && (use_i64_fast_path || use_numpy)
-                && decimal128_scale_matches(logical_scale, array.scale())
-                && decimal128_fits_i64(array),
-            i32::from(array.scale()),
-        ),
-        _ => (true, scale as i32),
+                && decimal128_fits_i64(array)
+        }
+        _ => true,
     };
     if use_i64_fast_path
         && can_narrow
@@ -101,10 +110,14 @@ pub(super) fn from_column(
     }
     Ok(Column::Number(NumberColumn {
         values,
-        materializer: NumberMaterializer {
-            scale: decimal_scale,
-        },
+        materializer: NumberMaterializer { scale },
     }))
+}
+
+fn incompatible_scale(expected: i32, actual: impl std::fmt::Display) -> PyErr {
+    PyValueError::new_err(format!(
+        "incompatible FIXED batch scale: expected {expected}, got {actual}"
+    ))
 }
 
 fn is_i64_width(array: &ArrayRef) -> bool {
@@ -142,25 +155,27 @@ impl PyMaterializer<SnowflakeFixed> for NumberNumpyIntMaterializer {
 }
 
 pub(crate) struct NumberNumpyFloatMaterializer {
-    scale: u32,
+    scale: i32,
     numpy: Arc<NumpyProvider>,
 }
 
 impl PyMaterializer<SnowflakeFixed> for NumberNumpyFloatMaterializer {
     fn materialize<'py>(&self, py: Python<'py>, value: i128) -> PyResult<Bound<'py, PyAny>> {
-        self.numpy
-            .float64(py, scaled_f64(value, -(self.scale as i32)))
+        self.numpy.float64(py, scaled_f64(value, -self.scale))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use arrow::array::{
-        ArrayRef, Decimal128Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+        Array, ArrayRef, Decimal128Array, Float64Array, Int8Array, Int16Array, Int32Array,
+        Int64Array,
     };
-    use arrow::datatypes::Schema;
+    use arrow::datatypes::{Field, Schema};
+    use arrow::record_batch::RecordBatch;
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
     use pyo3::types::{PyFloat, PyInt};
@@ -171,11 +186,78 @@ mod tests {
     };
     use crate::arrow::plan::SnowflakeFieldType;
 
-    fn number(scale: u32, precision: u32) -> SnowflakeFieldType {
+    fn number(scale: i32) -> SnowflakeFieldType {
         SnowflakeFieldType::Number {
-            scale: Some(scale),
-            precision,
+            scale,
+            decimal_narrowing: true,
         }
+    }
+
+    fn fixed_batch(array: impl Array + 'static, extra: &[(&str, &str)]) -> RecordBatch {
+        let mut metadata = HashMap::from([("logicalType".to_string(), "FIXED".to_string())]);
+        metadata.extend(extra.iter().map(|&(k, v)| (k.to_string(), v.to_string())));
+        let field = Field::new("n", array.data_type().clone(), true).with_metadata(metadata);
+        RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![Arc::new(array)]).unwrap()
+    }
+
+    #[test]
+    fn decimal128_physical_scale_carries_over_to_later_integer_batches() {
+        Python::initialize();
+        let decimal = |scale| {
+            Decimal128Array::from(vec![1234])
+                .with_precision_and_scale(20, scale)
+                .unwrap()
+        };
+        let first = fixed_batch(decimal(2), &[("precision", "20")]);
+        let context = ConversionContext::new(first.schema_ref()).unwrap();
+        let numpy = ConversionContext::with_numpy(first.schema_ref()).unwrap();
+
+        Python::attach(|py| {
+            let first = numpy.batch_converter(first).unwrap();
+            let row = first.materialize_row(py, 0).unwrap();
+            assert_py_decimal(&row.get_item(0).unwrap(), "12.34");
+
+            let ints = fixed_batch(Int64Array::from(vec![1234]), &[]);
+            let next = context.batch_converter(ints).unwrap();
+            let row = next.materialize_row(py, 0).unwrap();
+            assert_py_decimal(&row.get_item(0).unwrap(), "12.34");
+
+            for batch in [
+                fixed_batch(decimal(3), &[]),
+                fixed_batch(Int64Array::from(vec![1234]), &[("scale", "3")]),
+            ] {
+                let error = context
+                    .batch_converter(batch)
+                    .err()
+                    .expect("a later batch must use the planned coefficient scale");
+                assert!(error.is_instance_of::<PyValueError>(py));
+                assert!(
+                    error
+                        .to_string()
+                        .contains("incompatible FIXED batch scale: expected 2, got 3")
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn decimal128_rows_do_not_require_valid_precision_metadata() {
+        Python::initialize();
+        let values = Decimal128Array::from(vec![1234])
+            .with_precision_and_scale(20, 2)
+            .unwrap();
+        Python::attach(|py| {
+            for extra in [
+                &[("scale", "2")][..],
+                &[("scale", "2"), ("precision", "invalid")],
+            ] {
+                let batch = fixed_batch(values.clone(), extra);
+                let context = ConversionContext::new(batch.schema_ref()).unwrap();
+                let converter = context.batch_converter(batch).unwrap();
+                let row = converter.materialize_row(py, 0).unwrap();
+                assert_py_decimal(&row.get_item(0).unwrap(), "12.34");
+            }
+        });
     }
 
     #[test]
@@ -208,7 +290,7 @@ mod tests {
 
         Python::attach(|py| {
             for (array, first, last) in cases {
-                let column = ctx.converter_from_column(&array, &number(0, 38)).unwrap();
+                let column = ctx.converter_from_column(&array, &number(0)).unwrap();
                 assert_py_int(&column.to_py(py, 0).unwrap(), first);
                 assert_py_none(&column.to_py(py, 1).unwrap());
                 assert_py_int(&column.to_py(py, 2).unwrap(), last);
@@ -226,7 +308,7 @@ mod tests {
                 .with_precision_and_scale(38, 0)
                 .unwrap(),
         );
-        let column = ctx.converter_from_column(&array, &number(0, 38)).unwrap();
+        let column = ctx.converter_from_column(&array, &number(0)).unwrap();
 
         Python::attach(|py| {
             assert_py_int(&column.to_py(py, 0).unwrap(), 0);
@@ -272,7 +354,7 @@ mod tests {
 
         Python::attach(|py| {
             for (array, first, neg) in cases {
-                let column = ctx.converter_from_column(&array, &number(2, 38)).unwrap();
+                let column = ctx.converter_from_column(&array, &number(2)).unwrap();
                 assert_py_decimal(&column.to_py(py, 0).unwrap(), first);
                 assert_py_none(&column.to_py(py, 1).unwrap());
                 assert_py_decimal(&column.to_py(py, 2).unwrap(), neg);
@@ -290,7 +372,7 @@ mod tests {
                 .with_precision_and_scale(38, 2)
                 .unwrap(),
         );
-        let column = ctx.converter_from_column(&array, &number(2, 38)).unwrap();
+        let column = ctx.converter_from_column(&array, &number(2)).unwrap();
 
         Python::attach(|py| {
             assert_py_decimal(&column.to_py(py, 0).unwrap(), "1.23");
@@ -312,7 +394,7 @@ mod tests {
                 .with_precision_and_scale(38, 2)
                 .unwrap(),
         );
-        let column = ctx.converter_from_column(&array, &number(2, 38)).unwrap();
+        let column = ctx.converter_from_column(&array, &number(2)).unwrap();
 
         Python::attach(|py| {
             py.import("decimal")
@@ -336,7 +418,7 @@ mod tests {
         let ctx = ConversionContext::new(&Schema::empty()).unwrap();
 
         let array: ArrayRef = Arc::new(Int64Array::from(vec![Some(100)]));
-        let column = ctx.converter_from_column(&array, &number(2, 38)).unwrap();
+        let column = ctx.converter_from_column(&array, &number(2)).unwrap();
 
         Python::attach(|py| {
             let value = column.to_py(py, 0).unwrap();
@@ -352,7 +434,7 @@ mod tests {
         Python::initialize();
         let ctx = ConversionContext::new(&Schema::empty()).unwrap();
         let array: ArrayRef = Arc::new(Float64Array::from(vec![Some(1.0)]));
-        let err = match ctx.converter_from_column(&array, &number(0, 38)) {
+        let err = match ctx.converter_from_column(&array, &number(0)) {
             Ok(_) => panic!("expected physical mismatch for Float64 FIXED"),
             Err(err) => err,
         };
@@ -399,9 +481,7 @@ mod tests {
 
         Python::attach(|py| {
             for (array, first, last) in cases {
-                let column = context
-                    .converter_from_column(&array, &number(0, 38))
-                    .unwrap();
+                let column = context.converter_from_column(&array, &number(0)).unwrap();
                 assert_np_int64(&column.to_py(py, 0).unwrap(), first);
                 assert_py_none(&column.to_py(py, 1).unwrap());
                 assert_np_int64(&column.to_py(py, 2).unwrap(), last);
@@ -419,9 +499,7 @@ mod tests {
                 .with_precision_and_scale(38, 0)
                 .unwrap(),
         );
-        let column = context
-            .converter_from_column(&array, &number(0, 38))
-            .unwrap();
+        let column = context.converter_from_column(&array, &number(0)).unwrap();
 
         Python::attach(|py| {
             assert_py_int(&column.to_py(py, 0).unwrap(), 0);
@@ -441,9 +519,7 @@ mod tests {
         Python::initialize();
         let context = ConversionContext::with_numpy(&Schema::empty()).unwrap();
         let array: ArrayRef = Arc::new(Int64Array::from(vec![Some(123), None, Some(-123)]));
-        let column = context
-            .converter_from_column(&array, &number(2, 38))
-            .unwrap();
+        let column = context.converter_from_column(&array, &number(2)).unwrap();
 
         Python::attach(|py| {
             assert_np_float64(&column.to_py(py, 0).unwrap(), 1.23);
@@ -472,7 +548,7 @@ mod tests {
                         .with_precision_and_scale(20, scale)
                         .unwrap(),
                     );
-                    let field_type = number(scale as u32, 20);
+                    let field_type = number(i32::from(scale));
                     let expected = context
                         .converter_from_column(&integer, &field_type)
                         .unwrap();
@@ -499,9 +575,7 @@ mod tests {
                 .with_precision_and_scale(20, 2)
                 .unwrap(),
         );
-        let column = context
-            .converter_from_column(&array, &number(2, 20))
-            .unwrap();
+        let column = context.converter_from_column(&array, &number(2)).unwrap();
 
         Python::attach(|py| {
             assert_py_decimal(&column.to_py(py, 0).unwrap(), "1.23");
@@ -515,9 +589,7 @@ mod tests {
         Python::initialize();
         let context = ConversionContext::with_numpy(&Schema::empty()).unwrap();
         let array: ArrayRef = Arc::new(Int64Array::from(vec![Some(123456789012345678_i64)]));
-        let column = context
-            .converter_from_column(&array, &number(3, 38))
-            .unwrap();
+        let column = context.converter_from_column(&array, &number(3)).unwrap();
 
         // 123456789012345.678 rounds to 123456789012345.67; `unscaled as f64 / 1e3`
         // rounds twice and lands on 123456789012345.69.

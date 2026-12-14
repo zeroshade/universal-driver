@@ -45,16 +45,51 @@ impl TableConverter {
         self.convert_batch_with_widths(batch, &[])
     }
 
-    pub(super) fn convert_collected_batches(
+    pub(super) fn convert_collected_batches<E: From<PlanError>>(
         &self,
         wire_schema: &SchemaRef,
-        batches: Vec<RecordBatch>,
-    ) -> Result<Vec<RecordBatch>, PlanError> {
-        let widths = DecimalWidth::resolve(wire_schema, &batches)?;
-        batches
+        batches: impl IntoIterator<Item = Result<RecordBatch, E>>,
+    ) -> Result<Vec<RecordBatch>, E> {
+        let resolve_widths = DecimalWidth::requires_resolution(wire_schema);
+        let mut collected = Vec::new();
+        for batch in batches {
+            let batch = batch?;
+            collection::validate_fields(wire_schema, batch.schema_ref())?;
+            if resolve_widths {
+                if collected.last().is_none_or(|previous: &RecordBatch| {
+                    !Arc::ptr_eq(previous.schema_ref(), batch.schema_ref())
+                }) {
+                    self.validate_collection_fields(batch.schema_ref())?;
+                }
+                collected.push(batch);
+            } else {
+                collected.push(self.convert_batch(batch)?);
+            }
+        }
+        if !resolve_widths {
+            return Ok(collected);
+        }
+
+        // Keep the coefficients until we know a single width is safe for the result.
+        let widths = DecimalWidth::resolve(wire_schema, &collected)?;
+        collected
             .into_iter()
-            .map(|batch| self.convert_batch_with_widths(batch, &widths))
+            .map(|batch| {
+                self.convert_batch_with_widths(batch, &widths)
+                    .map_err(E::from)
+            })
             .collect()
+    }
+
+    fn validate_collection_fields(&self, schema: &Schema) -> Result<(), PlanError> {
+        for field in schema.fields() {
+            if logical_type(field) == Some("FIXED") {
+                fixed::conversion_scale(field)?;
+            } else {
+                self.output_type(field)?;
+            }
+        }
+        Ok(())
     }
 
     fn convert_batch_with_widths(
@@ -62,21 +97,55 @@ impl TableConverter {
         batch: RecordBatch,
         widths: &[DecimalWidth],
     ) -> Result<RecordBatch, PlanError> {
-        if !self.needs_conversion(batch.schema_ref(), widths)? {
-            return Ok(batch);
-        }
+        let convert = |index, field: &FieldRef, column: &ArrayRef| -> Result<_, PlanError> {
+            let width = widths.get(index);
+            if !field_needs_conversion(field, column, width)? {
+                return Ok(None);
+            }
+            let (new_field, new_column) = self.convert_column(field, Arc::clone(column), width)?;
+            Ok(
+                (!Arc::ptr_eq(field, &new_field) || !Arc::ptr_eq(column, &new_column))
+                    .then_some((new_field, new_column)),
+            )
+        };
 
-        let (schema, columns, _) = batch.into_parts();
-        let mut converted_columns = Vec::with_capacity(columns.len());
-        let mut converted_fields = Vec::with_capacity(columns.len());
-        for (index, (field, column)) in schema.fields().iter().zip(columns).enumerate() {
-            let (field, column) = self.convert_column(field, column, widths.get(index))?;
-            converted_fields.push(field);
-            converted_columns.push(column);
+        // A nullable integer may turn out to be safe after inspecting its values.
+        // Only rebuild the batch once a converter changes a field or column.
+        let mut first_change = None;
+        for (index, (field, column)) in batch
+            .schema_ref()
+            .fields()
+            .iter()
+            .zip(batch.columns())
+            .enumerate()
+        {
+            if let Some(converted) = convert(index, field, column)? {
+                first_change = Some((index, converted));
+                break;
+            }
         }
-        let schema =
-            Schema::new_with_metadata(converted_fields, Arc::unwrap_or_clone(schema).metadata);
-        RecordBatch::try_new(Arc::new(schema), converted_columns).context(ColumnConvertSnafu)
+        let Some((index, (field, column))) = first_change else {
+            return Ok(batch);
+        };
+
+        let (schema, mut columns, _) = batch.into_parts();
+        let mut fields = schema.fields().iter().cloned().collect::<Vec<_>>();
+        fields[index] = field;
+        columns[index] = column;
+        for (index, (field, column)) in schema
+            .fields()
+            .iter()
+            .zip(&mut columns)
+            .enumerate()
+            .skip(index + 1)
+        {
+            if let Some((new_field, new_column)) = convert(index, field, column)? {
+                fields[index] = new_field;
+                *column = new_column;
+            }
+        }
+        let schema = Schema::new_with_metadata(fields, Arc::unwrap_or_clone(schema).metadata);
+        RecordBatch::try_new(Arc::new(schema), columns).context(ColumnConvertSnafu)
     }
 
     pub(crate) fn convert_schema(&self, schema: Schema) -> Result<Schema, PlanError> {
@@ -90,19 +159,6 @@ impl TableConverter {
             fields.push(converted);
         }
         Ok(Schema::new_with_metadata(fields, schema.metadata))
-    }
-
-    fn needs_conversion(
-        &self,
-        schema: &Schema,
-        widths: &[DecimalWidth],
-    ) -> Result<bool, PlanError> {
-        for (index, field) in schema.fields().iter().enumerate() {
-            if field_needs_conversion(field, widths.get(index))? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     fn output_type(&self, field: &Field) -> Result<DataType, PlanError> {
@@ -210,20 +266,28 @@ fn logical_type(field: &Field) -> Option<&str> {
     field.metadata().get("logicalType").map(String::as_str)
 }
 
-fn field_needs_conversion(field: &Field, width: Option<&DecimalWidth>) -> Result<bool, PlanError> {
+fn field_needs_conversion(
+    field: &Field,
+    column: &ArrayRef,
+    width: Option<&DecimalWidth>,
+) -> Result<bool, PlanError> {
     if let Some(DecimalWidth::Exact(output)) = width {
         return Ok(output.as_ref() != field);
     }
     match logical_type(field) {
-        Some("FIXED") => Ok(fixed::conversion_scale(field)?.is_some_and(|scale| {
-            scale > 0
-                || matches!(field.data_type(), DataType::Decimal128(_, _))
-                || (matches!(width, Some(DecimalWidth::Narrow(DataType::Int64)))
-                    && matches!(
-                        field.data_type(),
-                        DataType::Int8 | DataType::Int16 | DataType::Int32
-                    ))
-        })),
+        Some("FIXED") => {
+            let scale = fixed::conversion_scale(field)?;
+            Ok(scale.is_some_and(|scale| {
+                scale > 0
+                    || matches!(field.data_type(), DataType::Decimal128(_, _))
+                    || (matches!(width, Some(DecimalWidth::Narrow(DataType::Int64)))
+                        && matches!(
+                            field.data_type(),
+                            DataType::Int8 | DataType::Int16 | DataType::Int32
+                        ))
+            }) || (matches!(width, None | Some(DecimalWidth::PerBatch))
+                && fixed::nullable_unscaled_with_nulls(field, column, scale)))
+        }
         Some("INTERVAL_DAY_TIME")
         | Some("TIME")
         | Some("TIMESTAMP_NTZ")

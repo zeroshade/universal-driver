@@ -1321,32 +1321,35 @@ fn parse_decfloat_str(v: &str) -> Result<(i16, Vec<u8>), ArrowError> {
         return Ok((0_i16, vec![0]));
     }
 
-    let lowered = v.to_lowercase();
-    let (coeff_str, exp_offset) = match lowered.split_once('e') {
-        Some((c, e)) => {
-            let exp: i16 = e
-                .parse()
-                .map_err(|e: std::num::ParseIntError| ArrowError::ExternalError(Box::new(e)))?;
-            (c, exp)
-        }
-        None => (v, 0_i16),
+    let invalid = || ArrowError::InvalidArgumentError("invalid DECFLOAT value".to_string());
+
+    let (coeff_str, exp_offset) = match v.split_once(['e', 'E']) {
+        Some((c, e)) => (c, e.parse::<i64>().map_err(|_| invalid())?),
+        None => (v, 0),
     };
 
-    let negative = coeff_str.starts_with('-');
-    let abs_coeff = coeff_str.trim_start_matches('-');
-
-    let (int_part, frac_part) = match abs_coeff.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (abs_coeff, ""),
+    // One optional sign: stripping every `-` would read `--1` as `-1`.
+    let (negative, abs_coeff) = match coeff_str.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, coeff_str),
     };
+    let (int_part, frac_part) = abs_coeff.split_once('.').unwrap_or((abs_coeff, ""));
+    if int_part.len() + frac_part.len() == 0
+        || !int_part
+            .bytes()
+            .chain(frac_part.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
 
     let digits = format!("{int_part}{frac_part}");
-    let frac_len = frac_part.len() as i16;
-
-    let mut mantissa: i128 = digits
-        .parse()
-        .map_err(|e: std::num::ParseIntError| ArrowError::ExternalError(Box::new(e)))?;
-    let mut exponent: i16 = exp_offset - frac_len;
+    let mut mantissa: i128 = digits.parse().map_err(|_| invalid())?;
+    // Wider than the stored i16: the fraction length and the trailing zeros
+    // both move it, and either can carry it past the range.
+    let mut exponent = exp_offset
+        .checked_sub(frac_part.len() as i64)
+        .ok_or_else(invalid)?;
 
     if negative {
         mantissa = -mantissa;
@@ -1358,6 +1361,7 @@ fn parse_decfloat_str(v: &str) -> Result<(i16, Vec<u8>), ArrowError> {
             exponent += 1;
         }
     }
+    let exponent = i16::try_from(exponent).map_err(|_| out_of_range("DECFLOAT exponent"))?;
 
     let bytes = i128::to_be_bytes(mantissa);
     let mantissa_bytes = minimal_twos_complement(&bytes);
@@ -2770,6 +2774,30 @@ mod tests {
         assert!(col.value(2));
         assert!(!col.value(3));
         assert!(col.is_null(4));
+    }
+
+    #[test]
+    fn malformed_decfloat_values_are_rejected() {
+        for (cell, message) in [
+            ("--1", "invalid DECFLOAT value"),
+            ("-", "invalid DECFLOAT value"),
+            ("1.2.3", "invalid DECFLOAT value"),
+            ("1x", "invalid DECFLOAT value"),
+            ("1e", "invalid DECFLOAT value"),
+            ("+1", "invalid DECFLOAT value"),
+            // The trailing zero carries the exponent past i16.
+            ("10e32767", "DECFLOAT exponent out of range"),
+            ("1e-32769", "DECFLOAT exponent out of range"),
+            ("0.1e-32768", "DECFLOAT exponent out of range"),
+        ] {
+            assert_eq!(
+                parse_decfloat_str(cell).unwrap_err().to_string(),
+                format!("Invalid argument error: {message}"),
+                "{cell}",
+            );
+        }
+        assert_eq!(parse_decfloat_str("-1.50E2").unwrap(), (1, vec![0xF1]));
+        assert_eq!(parse_decfloat_str("1e32767").unwrap(), (32767, vec![1]));
     }
 
     #[test]
