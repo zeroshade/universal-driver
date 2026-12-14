@@ -46,9 +46,10 @@ pub trait ParseChunk: Send + Sync + Clone + 'static {
 /// Downloads and parses one chunk, holding a `downloads` permit only while
 /// downloading.
 ///
-/// A chunk that fails to inflate or parse is downloaded and parsed once more,
-/// as gosnowflake does for decode errors: the downloader's own retries cover
-/// transport failures, not a body that arrived whole but damaged.
+/// A chunk whose body arrived whole but damaged is downloaded and parsed once
+/// more, as gosnowflake does for decode errors: the downloader's own retries
+/// cover transport failures only. An error the same bytes would raise again,
+/// such as a value outside its column's range, is not worth a second download.
 pub(super) async fn download_and_parse<P: ParseChunk>(
     downloader: &impl DownloadChunk,
     mut parser: P,
@@ -57,6 +58,7 @@ pub(super) async fn download_and_parse<P: ParseChunk>(
 ) -> Result<Vec<RecordBatch>, ArrowError> {
     let expected_rows = data.row_count;
     let mut retry = Some(data.clone());
+    let mut first_failure = None;
     // `spawn_blocking` leaves a scoped subscriber behind, and the driver's log
     // sink is one.
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -90,13 +92,18 @@ pub(super) async fn download_and_parse<P: ParseChunk>(
                 .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
                 parsed
             }
-            Err(e) if is_corrupt_body(&e) => Err(e),
-            Err(e) => return Err(e),
+            Err(e) if damaged_body_kind(&e).is_some() => Err(e),
+            // A second download that fails outright says nothing about the
+            // body; the decode failure that asked for it is the cause.
+            Err(e) => return Err(first_failure.unwrap_or(e)),
         };
         match (parsed, retry.take()) {
-            // The error is not logged: a JSON syntax error quotes the row.
-            (Err(_), Some(again)) => {
-                tracing::debug!("Result chunk failed to decode; downloading it again");
+            (Err(e), Some(again)) if damaged_body_kind(&e).is_some() => {
+                tracing::debug!(
+                    kind = damaged_body_kind(&e),
+                    "Result chunk failed to decode; downloading it again"
+                );
+                first_failure = Some(e);
                 data = again;
             }
             (parsed, _) => return parsed,
@@ -104,18 +111,25 @@ pub(super) async fn download_and_parse<P: ParseChunk>(
     }
 }
 
-/// Whether a download failed on a raw gzip body that arrived whole and would
-/// not inflate. A `Content-Encoding` the HTTP client decodes fails as a body
-/// read instead, which the downloader's retry policy owns.
-fn is_corrupt_body(error: &ArrowError) -> bool {
-    matches!(
-        error,
+/// Names the failure when it is one a damaged body causes: a body that does
+/// not inflate, or does not parse as its format. A `Content-Encoding` the HTTP
+/// client decodes fails as a body read instead, which the downloader's retry
+/// policy owns.
+fn damaged_body_kind(error: &ArrowError) -> Option<&'static str> {
+    match error {
+        ArrowError::JsonError(_) => Some("json"),
+        ArrowError::IpcError(_) => Some("ipc"),
+        ArrowError::ParseError(_) => Some("parse"),
         ArrowError::ExternalError(source)
             if matches!(
                 source.downcast_ref::<ChunkError>(),
                 Some(ChunkError::ChunkDecompression { .. })
-            )
-    )
+            ) =>
+        {
+            Some("decompression")
+        }
+        _ => None,
+    }
 }
 
 /// Channel message carrying all record batches from a single chunk.
@@ -492,6 +506,69 @@ mod tests {
             _expected_rows: Option<i32>,
         ) -> Result<Vec<RecordBatch>, ArrowError> {
             Ok(Vec::new())
+        }
+    }
+
+    type Download = Result<Vec<u8>, String>;
+
+    /// Hands out one scripted download result per call and counts the calls.
+    #[derive(Clone)]
+    struct ScriptedDownloader {
+        results: Arc<Mutex<Vec<Download>>>,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    impl ScriptedDownloader {
+        fn new(results: Vec<Download>) -> Self {
+            Self {
+                results: Arc::new(Mutex::new(results)),
+                calls: Arc::default(),
+            }
+        }
+    }
+
+    impl DownloadChunk for ScriptedDownloader {
+        async fn download_chunk(&self, _chunk: ChunkDownloadData) -> Result<Vec<u8>, ArrowError> {
+            *self.calls.lock().unwrap() += 1;
+            self.results
+                .lock()
+                .unwrap()
+                .remove(0)
+                .map_err(|message| ArrowError::ExternalError(message.into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_damaged_body_is_downloaded_again() {
+        let parser = crate::chunks::JsonChunkParser {
+            row_types: vec![crate::query_types::RowType::fixed("n", true, 38, 0)],
+        };
+        let wider_than_38_digits = format!(r#"["{}"]"#, "9".repeat(39)).into_bytes();
+        let truncated = br#"["1"#.to_vec();
+        let good = br#"["1"]"#.to_vec();
+        // (downloads, expected download count, expected error or success)
+        for (script, downloads, error) in [
+            // The same bytes would fail the same way.
+            (
+                vec![Ok(wider_than_38_digits), Ok(good.clone())],
+                1,
+                Some("Invalid argument error: numeric value does not fit 38 digits at scale 0"),
+            ),
+            (vec![Ok(truncated.clone()), Ok(good.clone())], 2, None),
+            // The decode failure is the cause, not the download that followed it.
+            (
+                vec![Ok(truncated), Err("403 Forbidden".to_string())],
+                2,
+                Some("Json error: Malformed JSON chunk: truncated row"),
+            ),
+        ] {
+            let downloader = ScriptedDownloader::new(script);
+            let result = download_and_parse(&downloader, parser.clone(), chunk(0), None).await;
+            assert_eq!(*downloader.calls.lock().unwrap(), downloads);
+            assert_eq!(
+                result.as_ref().err().map(ToString::to_string).as_deref(),
+                error
+            );
         }
     }
 

@@ -57,8 +57,13 @@ impl CollectionDecimalWidths {
     pub(super) fn observe_batch(&mut self, batch: &RecordBatch) {
         for (index, keep_decimal) in &mut self.columns {
             if !*keep_decimal {
-                *keep_decimal =
-                    !decimal128_fits_i64(batch.column(*index).as_primitive::<Decimal128Type>());
+                // A batch that lacks the column or holds another type is not
+                // narrowed; its conversion reports the mismatch.
+                *keep_decimal = batch
+                    .columns()
+                    .get(*index)
+                    .and_then(|column| column.as_primitive_opt::<Decimal128Type>())
+                    .is_none_or(|decimals| !decimal128_fits_i64(decimals));
             }
         }
     }

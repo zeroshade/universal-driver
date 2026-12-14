@@ -138,9 +138,11 @@ pub struct ChunkData {
     pub remote_chunks: Vec<ChunkDownloadData>,
 }
 
-impl From<&RowsetData> for ChunkData {
-    fn from(data: &RowsetData) -> Self {
-        match data {
+impl TryFrom<&RowsetData> for ChunkData {
+    type Error = super::query::QueryResponseProcessingError;
+
+    fn try_from(data: &RowsetData) -> Result<Self, Self::Error> {
+        Ok(match data {
             RowsetData::ArrowSingleChunk { chunk_base64 } => ChunkData {
                 format: ChunkFormatKind::ArrowIpc,
                 inline: InlineData::ArrowIpc(chunk_base64.clone()),
@@ -176,15 +178,14 @@ impl From<&RowsetData> for ChunkData {
                 inline: InlineData::SchemaOnly(rowtype.clone()),
                 remote_chunks: Vec::new(),
             },
-            RowsetData::Upload(_)
-            | RowsetData::Download(_)
-            | RowsetData::Incomplete
-            | RowsetData::NoData => ChunkData {
+            RowsetData::Upload(_) | RowsetData::Download(_) | RowsetData::NoData => ChunkData {
                 format: ChunkFormatKind::ArrowIpc,
                 inline: InlineData::None,
                 remote_chunks: Vec::new(),
             },
-        }
+            // Not an empty result: its rows cannot be decoded.
+            RowsetData::Incomplete => return super::query::missing_rowtype(),
+        })
     }
 }
 
@@ -734,10 +735,9 @@ impl DatabaseDriverV1 {
             })?;
         let result_set = rs_ptr.lock().await;
 
-        if matches!(result_set.data, RowsetData::Incomplete) {
-            return super::query::missing_rowtype().context(QueryResponseProcessSnafu);
-        }
-        let chunk_data = (&result_set.data).into();
+        let chunk_data = (&result_set.data)
+            .try_into()
+            .context(QueryResponseProcessSnafu)?;
 
         Ok(ChunkDataWithDescriptor {
             chunk_data,

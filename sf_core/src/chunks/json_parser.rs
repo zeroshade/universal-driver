@@ -113,6 +113,21 @@ impl ParseChunk for JsonChunkParser {
     }
 }
 
+/// Like `String::from_utf8_lossy`, but with one U+FFFD per invalid byte as Go's
+/// JSON decoder writes, where the standard library writes one for a whole
+/// truncated sequence.
+fn replace_invalid_utf8(bytes: &[u8]) -> Cow<'_, str> {
+    if let Ok(valid) = std::str::from_utf8(bytes) {
+        return Cow::Borrowed(valid);
+    }
+    let mut replaced = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        replaced.push_str(chunk.valid());
+        replaced.extend(chunk.invalid().iter().map(|_| char::REPLACEMENT_CHARACTER));
+    }
+    Cow::Owned(replaced)
+}
+
 fn malformed(detail: impl std::fmt::Display) -> ArrowError {
     ArrowError::JsonError(format!("Malformed JSON chunk: {detail}"))
 }
@@ -142,8 +157,10 @@ macro_rules! row_syntax_error {
     };
 }
 
+// Not a JSON error: the rows are well formed and disagree with the metadata,
+// which a second download would not change.
 fn column_count_error(expected: usize, actual: usize) -> ArrowError {
-    ArrowError::JsonError(if actual > expected {
+    ArrowError::InvalidArgumentError(if actual > expected {
         format!("Row has more columns than expected ({expected})")
     } else {
         format!("Expected {expected} columns but got {actual}")
@@ -237,7 +254,7 @@ fn parse_json_rows(
                 if depth == 0
                     && let Some(start) = row_start.take()
                 {
-                    let row = String::from_utf8_lossy(&data[start..=i]);
+                    let row = replace_invalid_utf8(&data[start..=i]);
                     if matches!(row, Cow::Owned(_)) {
                         replaced_rows += 1;
                     }
@@ -682,13 +699,14 @@ impl ColumnBuilder {
                     let v = if cell.len() <= 18
                         && let Some(v) = parse_i64_fixed(cell, *scale)
                     {
-                        i128::from(v)
+                        v
                     } else {
-                        parse_i128_from_bytes(cell, *scale)?
+                        // Only the storage bounds the value: gosnowflake reads
+                        // one beyond the declared precision, and so does this.
+                        i64::try_from(parse_i128_from_bytes(cell, *scale)?)
+                            .map_err(|_| out_of_range("numeric value"))?
                     };
-                    check_fixed_precision(v, *limit, *precision)?;
-                    // Within a precision of at most 18 digits, so it fits.
-                    builder.append_value(v as i64);
+                    builder.append_value(v);
                 }
                 FixedStorage::I128 { builder } => {
                     let v = parse_i128_from_bytes(cell, *scale)?;
@@ -795,7 +813,10 @@ impl ColumnBuilder {
                 builder.append_value(scaled_epoch(secs, frac, *scale)?);
             }
             ColumnBuilder::Binary { builder } => {
-                let v = hex::decode(text).map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
+                // The hex error names the offending character.
+                let v = hex::decode(text).map_err(|_| {
+                    ArrowError::InvalidArgumentError("invalid hex in binary value".to_string())
+                })?;
                 builder.append_value(v);
             }
             ColumnBuilder::Decfloat {
@@ -1109,7 +1130,10 @@ fn push_vector_value(
     values: &mut VectorValuesBuilder,
 ) -> Result<(), ArrowError> {
     let elems: Vec<serde_json::Value> =
-        serde_json::from_slice(cell).map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
+        // The JSON error quotes a cell of the wrong type.
+        serde_json::from_slice(cell).map_err(|_| {
+            ArrowError::InvalidArgumentError("VECTOR value must be a JSON array".to_string())
+        })?;
     if elems.len() != dimension {
         return Err(ArrowError::InvalidArgumentError(format!(
             "VECTOR expected {dimension} elements, got {}",
@@ -1240,12 +1264,12 @@ fn invalid_digit() -> ArrowError {
 
 /// `epoch * 10^scale + frac`, the single-integer form of a timestamp or time.
 fn scaled_epoch(epoch: i64, frac: i32, scale: u64) -> Result<i64, ArrowError> {
-    u32::try_from(scale)
-        .ok()
-        .and_then(|scale| 10i64.checked_pow(scale))
-        .and_then(|unit| epoch.checked_mul(unit))
-        .and_then(|scaled| scaled.checked_add(i64::from(frac)))
-        .ok_or_else(|| out_of_range("timestamp"))
+    // A negative fraction floors the epoch, so the product alone can pass
+    // i64::MIN while the sum is exactly it. A scale is at most 9, and i64
+    // times 10^9 fits in i128.
+    let unit = 10i128.pow(scale as u32);
+    i64::try_from(i128::from(epoch) * unit + i128::from(frac))
+        .map_err(|_| out_of_range("timestamp"))
 }
 
 fn parse_time_of_day(cell: &[u8], scale: u64) -> Result<(i64, i32), ArrowError> {
@@ -1579,11 +1603,17 @@ mod tests {
             ],
         };
         for (data, message) in [
-            (r#"["1"]"#, "Json error: Expected 2 columns but got 1"),
-            (r#"[]"#, "Json error: Expected 2 columns but got 0"),
+            (
+                r#"["1"]"#,
+                "Invalid argument error: Expected 2 columns but got 1",
+            ),
+            (
+                r#"[]"#,
+                "Invalid argument error: Expected 2 columns but got 0",
+            ),
             (
                 r#"["1","2","3"]"#,
-                "Json error: Row has more columns than expected (2)",
+                "Invalid argument error: Row has more columns than expected (2)",
             ),
         ] {
             assert_eq!(
@@ -1650,6 +1680,11 @@ mod tests {
             (RowType::text("t", true, 64, 256), r#"["SECRET" x]"#),
             (RowType::boolean("b", true), r#"["SECRET"]"#),
             (RowType::fixed("n", true, 10, 0), r#"["1SECRET"]"#),
+            (RowType::binary("b", true, 64, 64), r#"["SECRET"]"#),
+            (
+                RowType::vector("v", true, 1, VectorElementType::Int32),
+                r#"["\"SECRET\""]"#,
+            ),
         ] {
             let parser = JsonChunkParser {
                 row_types: vec![row_type],
@@ -1858,13 +1893,16 @@ mod tests {
         for (row, message) in [
             (
                 vec![Some("first".to_string()), None],
-                "Json error: Row has more columns than expected (1)",
+                "Invalid argument error: Row has more columns than expected (1)",
             ),
             (
                 vec![Some("first".to_string()), Some("extra".to_string())],
-                "Json error: Row has more columns than expected (1)",
+                "Invalid argument error: Row has more columns than expected (1)",
             ),
-            (vec![], "Json error: Expected 1 columns but got 0"),
+            (
+                vec![],
+                "Invalid argument error: Expected 1 columns but got 0",
+            ),
         ] {
             let rowset = vec![vec![Some("full".to_string())], row];
             let Err(ChunkError::ChunkRead { source, .. }) =
@@ -2223,8 +2261,6 @@ mod tests {
         for (precision, scale, cell) in [
             (38, 37, "10"),
             (38, 37, "-10"),
-            (10, 0, "10000000000"),
-            (10, 2, "100000000.00"),
             (20, 0, "100000000000000000000"),
         ] {
             let parser = JsonChunkParser {
@@ -2244,6 +2280,10 @@ mod tests {
             (38, 37, "9.9999999999999999999999999999999999999"),
             (10, 0, "-9999999999"),
             (10, 2, "99999999.99"),
+            // Up to 18 digits the storage is the only bound, as in gosnowflake.
+            (10, 0, "10000000000"),
+            (10, 2, "100000000.00"),
+            (18, 0, "9223372036854775807"),
         ] {
             let batches = parse(
                 vec![RowType::fixed("n", true, precision, scale)],
@@ -2251,6 +2291,58 @@ mod tests {
             );
             assert_eq!(batches[0].num_rows(), 1, "{cell}");
         }
+        let parser = JsonChunkParser {
+            row_types: vec![RowType::fixed("n", true, 18, 0)],
+        };
+        assert_eq!(
+            parser
+                .parse_chunk(br#"["9223372036854775808"]"#.to_vec(), None)
+                .unwrap_err()
+                .to_string(),
+            "Invalid argument error: numeric value out of range",
+        );
+    }
+
+    #[test]
+    fn negative_fractional_timestamp_at_the_i64_floor_decodes() {
+        // The floored epoch times 10^7 is below i64::MIN; the sum is exactly it.
+        let batches = parse(
+            vec![RowType::timestamp_ntz("ts", true, 7)],
+            br#"["-922337203685.4775808"]"#,
+        );
+        let col = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(col.value(0), i64::MIN);
+        let parser = JsonChunkParser {
+            row_types: vec![RowType::timestamp_ntz("ts", true, 7)],
+        };
+        assert_eq!(
+            parser
+                .parse_chunk(br#"["-922337203685.4775809"]"#.to_vec(), None)
+                .unwrap_err()
+                .to_string(),
+            "Invalid argument error: timestamp out of range",
+        );
+    }
+
+    #[test]
+    fn truncated_multibyte_sequence_is_replaced_per_byte() {
+        // Go's JSON decoder writes one U+FFFD for each invalid byte.
+        let batches = parse(
+            vec![RowType::text("t", true, 64, 256)],
+            b"[\"a\xe2\x82b\"],[\"\xf0\x9f\x98\"],[\"\xff\"]",
+        );
+        let col = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(col.value(0), "a\u{fffd}\u{fffd}b");
+        assert_eq!(col.value(1), "\u{fffd}\u{fffd}\u{fffd}");
+        assert_eq!(col.value(2), "\u{fffd}");
     }
 
     #[test]
