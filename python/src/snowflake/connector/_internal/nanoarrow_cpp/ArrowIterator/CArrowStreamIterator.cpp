@@ -154,8 +154,8 @@ void CArrowStreamIterator::initColumnConverters() {
     ArrowSchema* columnSchema = m_schema->children[i];
     ArrowArrayView* columnArrayView = m_currentArrayView->children[i];
 
-    auto converter =
-        getConverterFromSchema(columnSchema, columnArrayView, m_context, m_useNumpy, logger);
+    auto converter = getConverterFromSchema(columnSchema, columnArrayView, m_context,
+                                            m_useNumpy, ColumnLevel::TopLevel, logger);
     if (converter == nullptr) {
       std::string errorInfo =
           Logger::formatString("[Snowflake Exception] Failed to create converter for column %lld", i);

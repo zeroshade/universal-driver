@@ -18,12 +18,12 @@ ArrowTableConverter::ArrowTableConverter(bool number_to_decimal, bool force_micr
       m_timezone(timezone) {}
 
 // ---------------------------------------------------------------------------
-// convertIfNeeded – top-level dispatch on Snowflake logical type
+// convertIfNeeded – dispatch on Snowflake logical type
 // ---------------------------------------------------------------------------
 
 void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
                                           ArrowArrayView* columnArray,
-                                          bool knownFitsInt64) {
+                                          DecimalWidth decimalWidth) {
   ArrowSchemaView columnSchemaView;
   ArrowError error;
   int returnCode;
@@ -49,6 +49,9 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
   switch (st) {
     case SnowflakeType::Type::FIXED: {
       const bool isDecimal = columnSchemaView.type == NANOARROW_TYPE_DECIMAL128;
+      // Only top-level FIXED columns received the new Decimal128 wire representation.
+      if (isDecimal && decimalWidth == DecimalWidth::Preserve) break;
+
       int scale = 0;
       ArrowStringView scaleString = ArrowCharView(nullptr);
       if (metadata != nullptr) {
@@ -62,7 +65,7 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
       if (isDecimal) {
         scale = columnSchemaView.decimal_scale;
         if (!decimal128ScaleMatches(scaleString, scale) ||
-            (!knownFitsInt64 && !decimal128FitsInt64(columnArray))) {
+            (decimalWidth == DecimalWidth::CheckBatch && !decimal128FitsInt64(columnArray))) {
           break;
         }
       } else if (metadata != nullptr) {
@@ -106,7 +109,7 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
             break;
           }
           convertIfNeeded(columnSchemaView.schema->children[0],
-                          columnArray->children[0]);
+                          columnArray->children[0], DecimalWidth::Preserve);
           break;
         }
         default:
@@ -146,9 +149,9 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
             break;
           }
           convertIfNeeded(entries->children[0],
-                          columnArray->children[0]->children[0]);
+                          columnArray->children[0]->children[0], DecimalWidth::Preserve);
           convertIfNeeded(entries->children[1],
-                          columnArray->children[0]->children[1]);
+                          columnArray->children[0]->children[1], DecimalWidth::Preserve);
           break;
         }
         default:
@@ -170,7 +173,7 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
         case NANOARROW_TYPE_STRUCT:
           for (int i = 0; i < columnSchemaView.schema->n_children; i++) {
             convertIfNeeded(columnSchemaView.schema->children[i],
-                            columnArray->children[i]);
+                            columnArray->children[i], DecimalWidth::Preserve);
           }
           break;
         default:

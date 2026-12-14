@@ -40,11 +40,13 @@ MapConverter::MapConverter(ArrowSchemaView* schemaView, ArrowArrayView* array, P
 
   ArrowSchema* key_schema = entries->children[0];
   ArrowArrayView* key_array = array->children[0]->children[0];
-  m_key_converter = getConverterFromSchema(key_schema, key_array, context, useNumpy, logger);
+  m_key_converter =
+      getConverterFromSchema(key_schema, key_array, context, useNumpy, ColumnLevel::Nested, logger);
 
   ArrowSchema* value_schema = entries->children[1];
   ArrowArrayView* value_array = array->children[0]->children[1];
-  m_value_converter = getConverterFromSchema(value_schema, value_array, context, useNumpy, logger);
+  m_value_converter =
+      getConverterFromSchema(value_schema, value_array, context, useNumpy, ColumnLevel::Nested, logger);
 }
 
 PyObject* MapConverter::toPyObject(int64_t rowIndex) const {

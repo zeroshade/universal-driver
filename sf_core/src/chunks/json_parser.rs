@@ -1137,7 +1137,9 @@ fn push_vector_value(
                     )
                 })?;
                 let narrowed = v as f32;
-                if narrowed.is_infinite() && v.is_finite() {
+                // Outside f32 in either direction: too large, or too small to
+                // be anything but zero.
+                if (narrowed.is_infinite() && v.is_finite()) || (narrowed == 0.0 && v != 0.0) {
                     return Err(out_of_range("VECTOR element"));
                 }
                 builder.append_value(narrowed);
@@ -1600,6 +1602,7 @@ mod tests {
             (VectorElementType::Int32, "[4294967297]"),
             (VectorElementType::Int32, "[-2147483649]"),
             (VectorElementType::Float32, "[1e100]"),
+            (VectorElementType::Float32, "[1e-100]"),
         ] {
             let parser = JsonChunkParser {
                 row_types: vec![RowType::vector("v", true, 1, element_type)],
@@ -1619,6 +1622,10 @@ mod tests {
             (VectorElementType::Int32, "[-2147483648]"),
             (VectorElementType::Float32, "[3.4028234e38]"),
             (VectorElementType::Float32, "[0.1]"),
+            (VectorElementType::Float32, "[0.0]"),
+            (VectorElementType::Float32, "[-0.0]"),
+            // Subnormal in f32.
+            (VectorElementType::Float32, "[1e-45]"),
         ] {
             let batches = parse(
                 vec![RowType::vector("v", true, 1, element_type)],

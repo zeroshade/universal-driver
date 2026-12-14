@@ -22,7 +22,9 @@ namespace sf {
  */
 class ArrowTableConverter {
  public:
-    ArrowTableConverter(bool number_to_decimal, bool force_microsecond_precision, const std::string& timezone);
+  enum class DecimalWidth { CheckBatch, FitsInt64, Preserve };
+
+  ArrowTableConverter(bool number_to_decimal, bool force_microsecond_precision, const std::string& timezone);
 
   /**
    * Inspect the Snowflake logical-type metadata on @p columnSchema and
@@ -32,7 +34,7 @@ class ArrowTableConverter {
    * py::checkPyError() after the call).
    */
   void convertIfNeeded(ArrowSchema* columnSchema, ArrowArrayView* columnArray,
-                       bool knownFitsInt64 = false);
+                       DecimalWidth decimalWidth = DecimalWidth::CheckBatch);
 
  private:
   void narrowFixedNumberColumnToInt64(ArrowSchema* schema, ArrowArrayView* columnArray);

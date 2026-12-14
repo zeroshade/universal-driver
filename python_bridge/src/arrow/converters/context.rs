@@ -121,6 +121,24 @@ impl ConversionContext {
         array: &ArrayRef,
         field_type: &SnowflakeFieldType,
     ) -> PyResult<Column> {
+        self.converter_for_field(array, field_type, true)
+    }
+
+    pub(super) fn converter_from_child(
+        &self,
+        array: &ArrayRef,
+        field_type: &SnowflakeFieldType,
+    ) -> PyResult<Column> {
+        // Only top-level result columns received the new Decimal128 representation.
+        self.converter_for_field(array, field_type, false)
+    }
+
+    fn converter_for_field(
+        &self,
+        array: &ArrayRef,
+        field_type: &SnowflakeFieldType,
+        allow_decimal_narrowing: bool,
+    ) -> PyResult<Column> {
         match *field_type {
             SnowflakeFieldType::Boolean => boolean::from_column(array, field_type),
             SnowflakeFieldType::Number { scale, .. } => number::from_column(
@@ -129,6 +147,7 @@ impl ConversionContext {
                 scale,
                 Arc::clone(&self.numpy),
                 self.use_numpy,
+                allow_decimal_narrowing,
             ),
             SnowflakeFieldType::Real => {
                 real::from_column(array, field_type, Arc::clone(&self.numpy), self.use_numpy)
@@ -169,6 +188,7 @@ impl ConversionContext {
                 precision,
                 Arc::clone(&self.numpy),
                 self.use_numpy,
+                allow_decimal_narrowing,
             ),
             SnowflakeFieldType::Vector { .. } => vector::from_column(array, field_type),
             SnowflakeFieldType::ArrowMap => map::from_column(self, array),

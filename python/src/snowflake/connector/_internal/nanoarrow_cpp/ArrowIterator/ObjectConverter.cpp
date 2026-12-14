@@ -23,8 +23,8 @@ ObjectConverter::ObjectConverter(ArrowSchemaView* schemaView, ArrowArrayView* ar
 
     ArrowArrayView* child_array = array->children[i];
 
-    m_converters.push_back(
-        getConverterFromSchema(property_schema, child_array, context, useNumpy, logger));
+    m_converters.push_back(getConverterFromSchema(
+        property_schema, child_array, context, useNumpy, ColumnLevel::Nested, logger));
   }
 }
 

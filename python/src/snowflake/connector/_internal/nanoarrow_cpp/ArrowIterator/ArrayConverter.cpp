@@ -29,7 +29,8 @@ ArrayConverter::ArrayConverter(ArrowSchemaView* schemaView, ArrowArrayView* arra
 
   ArrowSchema* item_schema = schemaView->schema->children[0];
   ArrowArrayView* item_array = array->children[0];
-  m_item_converter = getConverterFromSchema(item_schema, item_array, context, useNumpy, logger);
+  m_item_converter =
+      getConverterFromSchema(item_schema, item_array, context, useNumpy, ColumnLevel::Nested, logger);
 }
 
 PyObject* ArrayConverter::toPyObject(int64_t rowIndex) const {

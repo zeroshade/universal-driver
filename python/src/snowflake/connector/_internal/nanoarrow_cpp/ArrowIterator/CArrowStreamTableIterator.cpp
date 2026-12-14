@@ -302,8 +302,7 @@ void CArrowStreamTableIterator::convertBatch() {
         const auto width = m_decimalWidths.empty() ? DecimalWidth::CheckBatch : m_decimalWidths[col];
         if (width != DecimalWidth::Preserve) {
           m_converter->convertIfNeeded(m_exportSchema->children[col],
-                                       m_currentArrayView->children[col],
-                                       width == DecimalWidth::FitsInt64);
+                                       m_currentArrayView->children[col], width);
         }
       }
     });

@@ -10,6 +10,7 @@ import pytest
 from snowflake.connector._internal.arrow_context import PARAMETER_TIMEZONE
 from snowflake.connector._internal.connection.freezable_proxy import SessionParametersProxy
 from snowflake.connector._internal.protobuf_gen.database_driver_v1_pb2 import ResultChunk
+from snowflake.connector.aio.result_batch import ResultBatch as AsyncResultBatch
 from snowflake.connector.constants import TIMESTAMP_LTZ
 from snowflake.connector.errors import Error, InterfaceError
 from snowflake.connector.result_batch import (
@@ -148,13 +149,12 @@ class TestProperties:
         batch.connection = None
         assert batch.connection is None
 
-    def test_rowcount_defaults_to_zero(self):
-        assert _make_batch().rowcount == 0
-
-    def test_rowcount_from_chunk(self):
-        chunk = ResultChunk(row_count=42)
-        batch = ResultBatch(chunk=chunk, description=_make_description("ID"), connection=None)
-        assert batch.rowcount == 42
+    @pytest.mark.parametrize("batch_class", [ResultBatch, AsyncResultBatch], ids=["sync", "async"])
+    @pytest.mark.parametrize("row_count, expected", [(None, -1), (0, 0), (42, 42)], ids=["unset", "zero", "positive"])
+    def test_rowcount_from_chunk(self, batch_class, row_count, expected):
+        chunk = ResultChunk() if row_count is None else ResultChunk(row_count=row_count)
+        batch = batch_class(chunk=chunk, description=_make_description("ID"), connection=None)
+        assert batch.rowcount == expected
 
     def test_compressed_size_none_when_unset(self):
         assert _make_batch().compressed_size is None

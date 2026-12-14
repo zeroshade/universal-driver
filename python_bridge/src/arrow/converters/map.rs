@@ -45,8 +45,8 @@ pub(super) fn from_column(context: &ConversionContext, array: &ArrayRef) -> PyRe
     let [key_field, value_field] = entry_fields(map.data_type())?;
     let key_type = SnowflakeFieldType::from_field(key_field.as_ref())?;
     let value_type = SnowflakeFieldType::from_field(value_field.as_ref())?;
-    let key = context.converter_from_column(map.keys(), &key_type)?;
-    let value = context.converter_from_column(map.values(), &value_type)?;
+    let key = context.converter_from_child(map.keys(), &key_type)?;
+    let value = context.converter_from_child(map.values(), &value_type)?;
     Ok(Column::Map(MapColumn {
         map,
         key: Box::new(key),
@@ -154,9 +154,9 @@ mod tests {
     }
 
     #[test]
-    fn map_row_is_dict_and_null_is_none() {
+    fn map_row_keeps_python_int_for_decimal_children_with_numpy() {
         Python::initialize();
-        let context = ConversionContext::new(&Schema::empty()).unwrap();
+        let context = ConversionContext::with_numpy(&Schema::empty()).unwrap();
         let array = varchar_int_map(vec![Some(1), Some(2)], Some(vec![true, false]));
         let column = context
             .converter_from_column(&array, &SnowflakeFieldType::ArrowMap)

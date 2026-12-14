@@ -179,12 +179,15 @@ pub(super) fn day_time_from_column(
     precision: Option<u32>,
     numpy: Arc<NumpyProvider>,
     use_numpy: bool,
+    allow_decimal_narrowing: bool,
 ) -> PyResult<Column> {
     let values = IntColumn::from_fixed(array, field_type)?;
     if use_numpy {
         // Only simple intervals used Int64 on the wire whenever their nanoseconds fit.
         if let IntColumn::Decimal128(array) = &values
-            && !(is_simple_day_time_precision(precision) && decimal128_fits_i64(array))
+            && !(allow_decimal_narrowing
+                && is_simple_day_time_precision(precision)
+                && decimal128_fits_i64(array))
         {
             return Ok(Column::IntervalDayTimeNumpyMs(IntervalNumpyColumn {
                 values,

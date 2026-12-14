@@ -187,6 +187,52 @@ def use_core_arrow(request):
     return request.param
 
 
+def test_collect_nested_fixed_keeps_decimal_children(use_core_arrow):
+    scalar = _fixed_batch([1], 0, decimal=True, precision=38)
+    nested_type = pa.list_(scalar.schema.field(0).with_name("item"))
+    # Native tables only accept structured arrays as pass-through fields without a logical type.
+    metadata = None if use_core_arrow else {"logicalType": "ARRAY"}
+    nested_field = pa.field("nested", nested_type, metadata=metadata)
+    schema = pa.schema([scalar.schema.field(0), nested_field])
+    values = [[Decimal(1), None], [Decimal(INT64_MAX + 1)]]
+    batches = [
+        pa.record_batch([scalar.column(0), pa.array([value], type=nested_type)], schema=schema) for value in values
+    ]
+    stream = _export_batches(*batches)
+
+    table = collect_arrow_table(
+        create_table_iterator(ctypes.addressof(stream), context=ArrowConverterContext(), use_core_arrow=use_core_arrow)
+    )
+
+    assert table.column(0).type == pa.int64()
+    assert table.schema.field("nested").equals(nested_field, check_metadata=True)
+    assert table.column("nested").to_pylist() == values
+
+
+@pytest.mark.parametrize("logical_type", ["FIXED", "INTERVAL_DAY_TIME"])
+def test_nested_decimal_map_values_keep_row_types_with_numpy(use_core_arrow, logical_type):
+    np = pytest.importorskip("numpy")
+    if logical_type == "FIXED":
+        item = _fixed_batch([123], 2, decimal=True)
+        expected = Decimal("1.23")
+    else:
+        item = _interval_batch([1_234_567], SIMPLE_INTERVAL_PRECISION, decimal=True)
+        expected = np.timedelta64(1, "ms")
+
+    key_field = pa.field("key", pa.string(), nullable=False, metadata={"logicalType": "TEXT"})
+    map_type = pa.map_(key_field, item.schema.field(0).with_name("value"))
+    field = pa.field("nested", map_type, metadata={"logicalType": "MAP"})
+    array = pa.MapArray.from_arrays([0, 1], pa.array(["a"]), item.column(0), type=map_type)
+    stream = _export_batches(pa.record_batch([array], schema=pa.schema([field])))
+
+    ((row,),) = create_row_iterator(
+        ctypes.addressof(stream), context=ArrowConverterContext(), use_numpy=True, use_core_arrow=use_core_arrow
+    )
+
+    assert type(row["a"]) is type(expected)
+    assert row["a"] == expected
+
+
 @pytest.mark.parametrize("wide_first", [False, True], ids=["narrow-first", "wide-first"])
 @pytest.mark.parametrize("scale, number_to_decimal", [(0, False), (5, False), (5, True)])
 def test_collect_fixed_keeps_exact_decimals_in_mixed_width_column(use_core_arrow, wide_first, scale, number_to_decimal):

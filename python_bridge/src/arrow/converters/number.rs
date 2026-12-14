@@ -58,6 +58,7 @@ pub(super) fn from_column(
     logical_scale: Option<u32>,
     numpy: Arc<NumpyProvider>,
     use_numpy: bool,
+    allow_decimal_narrowing: bool,
 ) -> PyResult<Column> {
     let scale = logical_scale.unwrap_or_default();
     let use_i64_fast_path = scale == 0 && !use_numpy;
@@ -70,7 +71,8 @@ pub(super) fn from_column(
     let (can_narrow, decimal_scale) = match &values {
         // Only trust the logical scale to select the integer path when it agrees with Arrow.
         IntColumn::Decimal128(array) => (
-            (use_i64_fast_path || use_numpy)
+            allow_decimal_narrowing
+                && (use_i64_fast_path || use_numpy)
                 && decimal128_scale_matches(logical_scale, array.scale())
                 && decimal128_fits_i64(array),
             i32::from(array.scale()),

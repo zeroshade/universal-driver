@@ -148,7 +148,7 @@ class CArrowStreamTableIterator {
    *  m_exportSchema so it can be produced independently of batch iteration. */
   nanoarrow::UniqueSchema m_streamSchemaExport;
 
-  enum class DecimalWidth { CheckBatch, FitsInt64, Preserve };
+  using DecimalWidth = ArrowTableConverter::DecimalWidth;
   std::vector<DecimalWidth> m_decimalWidths;
   std::vector<nanoarrow::UniqueArray> m_bufferedBatches;
   std::size_t m_nextBufferedBatch = 0;
