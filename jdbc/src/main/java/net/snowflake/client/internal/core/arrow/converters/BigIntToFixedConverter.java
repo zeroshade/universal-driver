@@ -82,7 +82,7 @@ public class BigIntToFixedConverter extends AbstractArrowVectorConverter {
   }
 
   protected long getLong(int index) {
-    return bigColumn.getLong(index);
+    return bigColumn.getUnscaledLong(index);
   }
 
   @Override

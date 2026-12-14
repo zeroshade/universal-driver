@@ -3,7 +3,6 @@ package net.snowflake.client.internal.core.arrow.converters;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -90,14 +89,13 @@ public class DecimalToScaledFixedConverterTest extends BaseConverterTest {
   }
 
   @Test
-  public void shouldDispatchDecimalVectorToScaledFixedConverter() throws Exception {
-    Column vector = createNanosVector(BigDecimal.valueOf(NANOS_PER_SECOND));
-    try {
+  public void shouldPreserveDurationConversionForLongSizedDecimalInterval() {
+    Map<String, String> meta = fixedFieldMeta();
+    meta.put("logicalType", "INTERVAL_DAY_TIME");
+    try (Column vector = ColumnBuilder.decimal("col_interval", PRECISION, SCALE, meta)) {
+      ColumnBuilder.set(vector, 0, BigDecimal.valueOf(NANOS_PER_SECOND));
       ArrowVectorConverter converter = ArrowVectorConverterUtil.initConverter(vector, this, 0);
-      assertInstanceOf(DecimalToScaledFixedConverter.class, converter);
       assertEquals(Duration.ofSeconds(1), converter.toDuration(0));
-    } finally {
-      vector.close();
     }
   }
 

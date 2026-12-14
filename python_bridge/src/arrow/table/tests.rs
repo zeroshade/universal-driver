@@ -11,7 +11,7 @@ use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 
-use super::{TableConverter, field_needs_conversion};
+use super::TableConverter;
 use crate::arrow::error::PlanError;
 
 fn metadata(pairs: &[(&str, &str)]) -> HashMap<String, String> {
@@ -81,7 +81,6 @@ fn convert_schema_passthrough_untouched_logical_types() {
             vec![field("v", data_type, logical)],
             metadata(&[("queryId", "q")]),
         );
-        assert!(!field_needs_conversion(schema.field(0), schema.field(0).data_type()).unwrap());
         let converted = converter().convert_schema(schema.clone()).unwrap();
         assert_eq!(converted, schema);
     }
@@ -937,25 +936,9 @@ fn convert_schema_timestamp_tz_defaults_to_nanoseconds_with_session_timezone() {
 }
 
 #[test]
-fn field_needs_conversion_for_scaled_fixed_but_not_decimal128() {
-    let scaled = Field::new("n", DataType::Int64, true)
-        .with_metadata(metadata(&[("logicalType", "FIXED"), ("scale", "2")]));
-    assert!(field_needs_conversion(&scaled, scaled.data_type()).unwrap());
-
-    let decimal = Field::new("n", DataType::Decimal128(38, 2), true)
-        .with_metadata(metadata(&[("logicalType", "FIXED"), ("scale", "2")]));
-    assert!(!field_needs_conversion(&decimal, decimal.data_type()).unwrap());
-
-    let unscaled = Field::new("n", DataType::Int64, true)
-        .with_metadata(metadata(&[("logicalType", "FIXED"), ("scale", "0")]));
-    assert!(!field_needs_conversion(&unscaled, unscaled.data_type()).unwrap());
-}
-
-#[test]
-fn field_needs_conversion_rejects_invalid_fixed_scale() {
-    let field = Field::new("n", DataType::Int64, true)
-        .with_metadata(metadata(&[("logicalType", "FIXED"), ("scale", "x")]));
-    let err = field_needs_conversion(&field, field.data_type()).unwrap_err();
+fn convert_schema_rejects_invalid_fixed_scale() {
+    let schema = Schema::new(vec![fixed_field("n", DataType::Int64, "x")]);
+    let err = converter().convert_schema(schema).unwrap_err();
     assert!(matches!(err, PlanError::InvalidMetadata { .. }));
 }
 
@@ -1133,6 +1116,79 @@ fn convert_batch_fixed_scale_0_passthrough() {
     let converted = converter().convert_batch(batch.clone()).unwrap();
     assert_eq!(converted.schema().as_ref(), batch.schema().as_ref());
     assert_eq!(converted.column(0).as_ref(), batch.column(0).as_ref());
+}
+
+#[test]
+fn convert_batch_in_range_decimal128_fixed_matches_int64() {
+    let ints = vec![Some(i64::MIN), None, Some(12345), Some(i64::MAX)];
+    for (precision, scale, scale_metadata) in [(38, 0, "0"), (20, 5, "5"), (38, 5, "5")] {
+        let decimal = Decimal128Array::new(
+            vec![i128::from(i64::MIN), 1 << 80, 12345, i128::from(i64::MAX)].into(),
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        )
+        .with_precision_and_scale(precision, scale)
+        .unwrap();
+        let decimal = fixed_batch(
+            DataType::Decimal128(precision, scale),
+            scale_metadata,
+            decimal,
+        );
+        let integer = fixed_batch(
+            DataType::Int64,
+            scale_metadata,
+            Int64Array::from(ints.clone()),
+        );
+        for number_to_decimal in [false, true] {
+            let converter = TableConverter::new(number_to_decimal, false, None);
+            let expected = converter.convert_batch(integer.clone()).unwrap();
+            let actual = converter.convert_batch(decimal.clone()).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
+fn convert_batch_out_of_range_decimal128_fixed_stays_decimal() {
+    for (scale, scale_metadata) in [(0, "0"), (5, "5")] {
+        for outside_i64 in [i128::from(i64::MIN) - 1, i128::from(i64::MAX) + 1] {
+            let decimal = Decimal128Array::from(vec![Some(12345), None, Some(outside_i64)])
+                .with_precision_and_scale(20, scale)
+                .unwrap();
+            let batch = fixed_batch(DataType::Decimal128(20, scale), scale_metadata, decimal);
+            for number_to_decimal in [false, true] {
+                let converter = TableConverter::new(number_to_decimal, false, None);
+                assert_eq!(converter.convert_batch(batch.clone()).unwrap(), batch);
+            }
+        }
+    }
+}
+
+#[test]
+fn convert_empty_and_all_null_decimal128_fixed_matches_int64() {
+    for (scale, scale_metadata) in [(0, "0"), (5, "5")] {
+        for len in [0, 2] {
+            let integer = fixed_batch(DataType::Int64, scale_metadata, Int64Array::new_null(len));
+            let decimal = fixed_batch(
+                DataType::Decimal128(20, scale),
+                scale_metadata,
+                Decimal128Array::new_null(len)
+                    .with_precision_and_scale(20, scale)
+                    .unwrap(),
+            );
+            for number_to_decimal in [false, true] {
+                let converter = TableConverter::new(number_to_decimal, false, None);
+                let expected = converter.convert_batch(integer.clone()).unwrap();
+                let actual = converter.convert_batch(decimal.clone()).unwrap();
+                assert_eq!(actual, expected);
+                assert_eq!(
+                    converter
+                        .convert_schema(decimal.schema_ref().as_ref().clone())
+                        .unwrap(),
+                    *expected.schema_ref().as_ref()
+                );
+            }
+        }
+    }
 }
 
 #[test]

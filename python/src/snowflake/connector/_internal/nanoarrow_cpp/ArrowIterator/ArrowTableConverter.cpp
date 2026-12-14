@@ -3,6 +3,7 @@
 #include <cstring>
 #include <string>
 
+#include "FixedInt64.hpp"
 #include "Python/Common.hpp"
 #include "SnowflakeType.hpp"
 #include "Util/time.hpp"
@@ -58,10 +59,15 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
         scale = std::stoi(
             std::string(scaleString.data, scaleString.size_bytes));
       }
-      if (scale > 0 &&
-          columnSchemaView.type != NANOARROW_TYPE_DECIMAL128) {
+      const bool isDecimal = columnSchemaView.type == NANOARROW_TYPE_DECIMAL128;
+      if (isDecimal && !decimal128FitsInt64(columnArray)) {
+        break;
+      }
+      if (scale > 0) {
         convertScaledFixedNumberColumn_nanoarrow(&columnSchemaView,
                                                  columnArray, scale);
+      } else if (isDecimal) {
+        narrowFixedNumberColumnToInt64(columnSchema, columnArray);
       }
       break;
     }
@@ -321,8 +327,48 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
 }
 
 // ---------------------------------------------------------------------------
-// Scaled fixed-number conversion
+// Fixed-number conversion
 // ---------------------------------------------------------------------------
+
+void ArrowTableConverter::narrowFixedNumberColumnToInt64(
+    ArrowSchema* schema, ArrowArrayView* columnArray) {
+  nanoarrow::UniqueArray newUniqueArray;
+  ArrowArray* newArray = newUniqueArray.get();
+  int returnCode = ArrowArrayInitFromType(newArray, NANOARROW_TYPE_INT64);
+  SF_CHECK_ARROW_RC(returnCode,
+                    "[Snowflake Exception] error initializing int64 array, "
+                    "error code: %d",
+                    returnCode);
+  returnCode = ArrowArrayReserve(newArray, columnArray->length);
+  SF_CHECK_ARROW_RC(returnCode,
+                    "[Snowflake Exception] error reserving int64 values, "
+                    "error code: %d",
+                    returnCode);
+  for (int64_t row = 0; row < columnArray->length; ++row) {
+    returnCode = ArrowArrayViewIsNull(columnArray, row)
+                     ? ArrowArrayAppendNull(newArray, 1)
+                     : ArrowArrayAppendInt(newArray, getFixedInt64(columnArray, row));
+    SF_CHECK_ARROW_RC(returnCode,
+                      "[Snowflake Exception] error appending int64 value, "
+                      "error code: %d",
+                      returnCode);
+  }
+
+  ArrowError error;
+  returnCode = ArrowArrayFinishBuildingDefault(newArray, &error);
+  SF_CHECK_ARROW_RC(returnCode,
+                    "[Snowflake Exception] error finishing int64 array: %s, "
+                    "error code: %d",
+                    ArrowErrorMessage(&error), returnCode);
+  // Unscaled Int64 was a passthrough, including its field metadata.
+  returnCode = ArrowSchemaSetType(schema, NANOARROW_TYPE_INT64);
+  SF_CHECK_ARROW_RC(returnCode,
+                    "[Snowflake Exception] error setting schema type int64, "
+                    "error code: %d",
+                    returnCode);
+  columnArray->array->release(columnArray->array);
+  ArrowArrayMove(newArray, columnArray->array);
+}
 
 template <typename T>
 double ArrowTableConverter::convertScaledFixedNumberToDouble(
@@ -378,6 +424,13 @@ void ArrowTableConverter::convertScaledFixedNumberColumnToDecimalColumn_nanoarro
                     "[Snowflake Exception] error setting schema name, "
                     "error code: %d",
                     returnCode);
+
+  if (columnArray->storage_type == NANOARROW_TYPE_DECIMAL128) {
+    // The mantissas already have the required layout; only the field needs rewriting.
+    field->schema->release(field->schema);
+    ArrowSchemaMove(newSchema, field->schema);
+    return;
+  }
 
   returnCode = ArrowArrayInitFromSchema(newArray, newSchema, &error);
   SF_CHECK_ARROW_RC(returnCode,
@@ -450,7 +503,7 @@ void ArrowTableConverter::convertScaledFixedNumberColumnToDoubleColumn_nanoarrow
     if (ArrowArrayViewIsNull(columnArray, rowIdx)) {
       returnCode = ArrowArrayAppendNull(newArray, 1);
     } else {
-      auto originalVal = ArrowArrayViewGetIntUnsafe(columnArray, rowIdx);
+      auto originalVal = getFixedInt64(columnArray, rowIdx);
       returnCode = ArrowArrayAppendDouble(
           newArray, convertScaledFixedNumberToDouble(scale, originalVal));
     }

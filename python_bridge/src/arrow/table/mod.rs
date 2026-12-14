@@ -7,8 +7,7 @@ use snafu::ResultExt;
 
 use crate::arrow::converters::TimezoneProvider;
 use crate::arrow::error::{
-    ColumnConvertSnafu, InvalidMetadataSnafu, InvalidScaleSnafu, PlanError,
-    UnsupportedSnowflakeTypeSnafu,
+    ColumnConvertSnafu, InvalidScaleSnafu, PlanError, UnsupportedSnowflakeTypeSnafu,
 };
 use crate::arrow::plan::reject_nested_arrow_type;
 
@@ -45,43 +44,33 @@ impl TableConverter {
 
         let (schema, columns, _) = batch.into_parts();
         let mut converted_columns = Vec::with_capacity(columns.len());
+        let mut converted_fields = Vec::with_capacity(columns.len());
         for (field, column) in schema.fields().iter().zip(columns) {
-            converted_columns.push(self.convert_column(field.as_ref(), column)?);
+            let (field, column) = self.convert_column(field, column)?;
+            converted_fields.push(field);
+            converted_columns.push(column);
         }
-        let types: Vec<DataType> = converted_columns
-            .iter()
-            .map(|column| column.data_type().clone())
-            .collect();
-        let schema = self.convert_fields(Arc::unwrap_or_clone(schema), Some(&types))?;
+        let schema =
+            Schema::new_with_metadata(converted_fields, Arc::unwrap_or_clone(schema).metadata);
         RecordBatch::try_new(Arc::new(schema), converted_columns).context(ColumnConvertSnafu)
     }
 
     pub(crate) fn convert_schema(&self, schema: Schema) -> Result<Schema, PlanError> {
-        self.convert_fields(schema, None)
-    }
-
-    fn convert_fields(
-        &self,
-        schema: Schema,
-        column_types: Option<&[DataType]>,
-    ) -> Result<Schema, PlanError> {
-        let Schema {
-            fields, metadata, ..
-        } = schema;
-        let mut converted = Vec::with_capacity(fields.len());
-        for (index, field) in fields.iter().enumerate() {
-            let data_type = match column_types {
-                Some(types) => types[index].clone(),
-                None => self.output_type(field.as_ref())?,
+        let mut fields = Vec::with_capacity(schema.fields().len());
+        for field in schema.fields() {
+            let converted = if logical_type(field) == Some("FIXED") {
+                fixed::empty_field(field, self.number_to_decimal)?
+            } else {
+                converted_field(field, &self.output_type(field)?)
             };
-            converted.push(converted_field(field.clone(), data_type));
+            fields.push(converted);
         }
-        Ok(Schema::new_with_metadata(converted, metadata))
+        Ok(Schema::new_with_metadata(fields, schema.metadata))
     }
 
     fn needs_conversion(&self, schema: &Schema) -> Result<bool, PlanError> {
         for field in schema.fields() {
-            if field_needs_conversion(field, field.data_type())? {
+            if field_needs_conversion(field)? {
                 return Ok(true);
             }
         }
@@ -90,25 +79,6 @@ impl TableConverter {
 
     fn output_type(&self, field: &Field) -> Result<DataType, PlanError> {
         match logical_type(field) {
-            Some("FIXED") => {
-                if field_needs_conversion(field, field.data_type())? {
-                    if self.number_to_decimal {
-                        let scale = utils::scale_or(field, 0)?;
-                        let scale = i8::try_from(scale).map_err(|_| {
-                            InvalidMetadataSnafu {
-                                key: "scale".to_string(),
-                                value: scale.to_string(),
-                            }
-                            .build()
-                        })?;
-                        Ok(DataType::Decimal128(38, scale))
-                    } else {
-                        Ok(DataType::Float64)
-                    }
-                } else {
-                    Ok(field.data_type().clone())
-                }
-            }
             Some("TIME") => {
                 let scale = utils::scale(field)?;
                 if !(0..=9).contains(&scale) {
@@ -151,9 +121,13 @@ impl TableConverter {
         }
     }
 
-    fn convert_column(&self, field: &Field, column: ArrayRef) -> Result<ArrayRef, PlanError> {
-        match logical_type(field) {
-            Some("FIXED") => fixed::convert(field, column, self.number_to_decimal),
+    fn convert_column(
+        &self,
+        field: &FieldRef,
+        column: ArrayRef,
+    ) -> Result<(FieldRef, ArrayRef), PlanError> {
+        let column = match logical_type(field) {
+            Some("FIXED") => return fixed::convert(field, column, self.number_to_decimal),
             Some("TIME") => time::convert(field, column),
             Some("INTERVAL_DAY_TIME") => interval::convert(field, column),
             Some("TIMESTAMP_NTZ") => {
@@ -180,7 +154,8 @@ impl TableConverter {
                 Ok(column)
             }
             _ => Ok(column),
-        }
+        }?;
+        Ok((converted_field(field, column.data_type()), column))
     }
 }
 
@@ -188,11 +163,10 @@ fn logical_type(field: &Field) -> Option<&str> {
     field.metadata().get("logicalType").map(String::as_str)
 }
 
-fn field_needs_conversion(field: &Field, data_type: &DataType) -> Result<bool, PlanError> {
+fn field_needs_conversion(field: &Field) -> Result<bool, PlanError> {
     match logical_type(field) {
-        Some("FIXED") => {
-            Ok(utils::scale_or(field, 0)? > 0 && !matches!(data_type, DataType::Decimal128(_, _)))
-        }
+        Some("FIXED") => Ok(utils::scale_or(field, 0)? > 0
+            || matches!(field.data_type(), DataType::Decimal128(_, _))),
         Some("TIME")
         | Some("INTERVAL_DAY_TIME")
         | Some("TIMESTAMP_NTZ")
@@ -200,7 +174,7 @@ fn field_needs_conversion(field: &Field, data_type: &DataType) -> Result<bool, P
         | Some("TIMESTAMP_TZ")
         | Some("DECFLOAT") => Ok(true),
         Some(logical @ ("ARRAY" | "MAP" | "OBJECT" | "VARIANT")) => {
-            reject_nested_arrow_type(logical, data_type)?;
+            reject_nested_arrow_type(logical, field.data_type())?;
             Ok(false)
         }
         _ => Ok(false),
@@ -210,11 +184,15 @@ fn field_needs_conversion(field: &Field, data_type: &DataType) -> Result<bool, P
 // Passthrough keeps the wire Field (and its metadata). A type change builds a
 // new Field with only name and nullability — Cython drops logicalType/scale
 // on rewritten columns.
-fn converted_field(field: FieldRef, data_type: DataType) -> FieldRef {
-    if data_type == *field.data_type() {
-        field
+fn converted_field(field: &FieldRef, data_type: &DataType) -> FieldRef {
+    if data_type == field.data_type() {
+        Arc::clone(field)
     } else {
-        Arc::new(Field::new(field.name(), data_type, field.is_nullable()))
+        Arc::new(Field::new(
+            field.name(),
+            data_type.clone(),
+            field.is_nullable(),
+        ))
     }
 }
 

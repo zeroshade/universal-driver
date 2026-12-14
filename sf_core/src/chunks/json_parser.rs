@@ -313,10 +313,9 @@ fn scan_json_row_serde(line: &str, builders: &mut [ColumnBuilder]) -> Result<(),
     Ok(())
 }
 
-/// i64 fast-path storage for FIXED columns. Falls back to Vec<Option<i128>> only when
-/// a value's digit count exceeds 18 (i.e., won't fit in i64).
+/// Storage for FIXED columns, chosen from the column's declared precision.
 pub(super) enum FixedStorage {
-    /// All values so far fit in i64. Builder appends directly to Arrow buffer.
+    /// Precision of at most 18 digits: every value fits in i64.
     I64 {
         builder: arrow::array::PrimitiveBuilder<Int64Type>,
     },
@@ -347,7 +346,8 @@ pub(super) enum IntervalDaySecondStorage {
     I64 {
         builder: arrow::array::PrimitiveBuilder<Int64Type>,
     },
-    /// At least one value exceeded i64 range.
+    /// Wider precision: Decimal128 whatever the values, so every chunk of a
+    /// result has the same type. Wrappers narrow a batch that fits in i64.
     I128 {
         builder: arrow::array::PrimitiveBuilder<Decimal128Type>,
     },
@@ -457,8 +457,14 @@ impl ColumnBuilder {
                     .ok()
                     .and_then(|precision| 10u128.checked_pow(precision))
                     .unwrap_or(u128::MAX),
-                storage: FixedStorage::I64 {
-                    builder: arrow::array::PrimitiveBuilder::<Int64Type>::with_capacity(capacity),
+                storage: if *precision <= MAX_I64_FIXED_PRECISION {
+                    FixedStorage::I64 {
+                        builder: arrow::array::PrimitiveBuilder::with_capacity(capacity),
+                    }
+                } else {
+                    FixedStorage::I128 {
+                        builder: arrow::array::PrimitiveBuilder::with_capacity(capacity),
+                    }
                 },
             },
             RowType::Text { .. }
@@ -684,30 +690,19 @@ impl ColumnBuilder {
                 limit,
                 storage,
             } => match storage {
-                // Start with i64 for compactness. On the first value that overflows i64,
-                // promote the entire column to Decimal128 and stay there for all
-                // subsequent values in this chunk.
                 FixedStorage::I64 { builder } => {
                     // A malformed short cell falls through to the checked parser
                     // for its error.
-                    if cell.len() <= 18
+                    let v = if cell.len() <= 18
                         && let Some(v) = parse_i64_fixed(cell, *scale)
                     {
-                        check_fixed_precision(v.into(), *limit, *precision)?;
-                        builder.append_value(v);
+                        i128::from(v)
                     } else {
-                        let v128 = parse_i128_from_bytes(cell, *scale)?;
-                        check_fixed_precision(v128, *limit, *precision)?;
-                        if let Ok(v) = i64::try_from(v128) {
-                            builder.append_value(v);
-                        } else {
-                            let mut decimal_builder = convert_i64_to_decimal128(builder);
-                            decimal_builder.append_value(v128);
-                            *storage = FixedStorage::I128 {
-                                builder: decimal_builder,
-                            };
-                        }
-                    }
+                        parse_i128_from_bytes(cell, *scale)?
+                    };
+                    check_fixed_precision(v, *limit, *precision)?;
+                    // Within a precision of at most 18 digits, so it fits.
+                    builder.append_value(v as i64);
                 }
                 FixedStorage::I128 { builder } => {
                     let v = parse_i128_from_bytes(cell, *scale)?;
@@ -1244,6 +1239,9 @@ fn minimal_twos_complement(bytes: &[u8]) -> Vec<u8> {
 
     bytes[start..].to_vec()
 }
+
+/// The widest FIXED column whose every value fits in i64.
+const MAX_I64_FIXED_PRECISION: u64 = 18;
 
 /// Cap on the child values a VECTOR column reserves up front (4 MiB of them).
 const MAX_VECTOR_RESERVED_VALUES: usize = 1 << 20;
@@ -2081,6 +2079,44 @@ mod tests {
                         .to_string(),
                     "Invalid argument error: empty numeric value",
                     "{data} at scale {scale}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_column_type_follows_the_declared_precision() {
+        // A small chunk, a large one and an empty one of the same column must
+        // agree, or the stream that carries them fails.
+        for (precision, small, large) in [
+            (18, "1", "999999999999999999"),
+            (19, "1", "9999999999999999999"),
+            (38, "1", "10000000000000000000"),
+        ] {
+            let parser = JsonChunkParser {
+                row_types: vec![RowType::fixed("n", true, precision, 0)],
+            };
+            let schemas: Vec<_> = [format!(r#"["{small}"]"#), format!(r#"["{large}"]"#)]
+                .into_iter()
+                .map(|chunk| parser.parse_chunk(chunk.into_bytes(), Some(1)).unwrap()[0].schema())
+                .chain([parser.parse_chunk(vec![], Some(0)).unwrap()[0].schema()])
+                .chain([convert_string_rowset_to_arrow_reader(
+                    &[vec![Some(small.to_string())]],
+                    &parser.row_types,
+                )
+                .unwrap()
+                .schema()])
+                .collect();
+            let expected = if precision <= 18 {
+                DataType::Int64
+            } else {
+                DataType::Decimal128(precision as u8, 0)
+            };
+            for schema in schemas {
+                assert_eq!(
+                    schema.field(0).data_type(),
+                    &expected,
+                    "precision {precision}"
                 );
             }
         }

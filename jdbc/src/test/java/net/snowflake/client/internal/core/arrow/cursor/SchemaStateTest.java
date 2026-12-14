@@ -5,12 +5,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.sql.Types;
 import java.util.Collections;
@@ -139,6 +142,44 @@ public class SchemaStateTest {
       assertEquals("gamma", secondC1.toString(0));
       assertTrue(schema.hasCachedConverter(1));
       assertFalse(schema.hasCachedConverter(2));
+    }
+  }
+
+  @Test
+  void shouldSelectFixedConversionForEachBindingOfSameRoot() {
+    Map<String, String> meta = new HashMap<>();
+    meta.put("logicalType", "FIXED");
+    meta.put("precision", "38");
+    meta.put("scale", "0");
+    try (ColumnBatch root = ColumnBatch.of(ColumnBuilder.decimal("c", 38, 0, meta))) {
+      SchemaState schema = new SchemaState(root);
+      ByteBuffer[] slots = root.newSlots();
+      ByteBuffer firstRowOnly = ByteBuffer.wrap(new byte[] {0b01});
+      slots[0] = firstRowOnly;
+      // The second value only counts toward width when the validity bit makes it non-null.
+      slots[2] =
+          ByteBuffer.allocate(4 * Long.BYTES)
+              .order(ByteOrder.LITTLE_ENDIAN)
+              .putLong(0, 1L)
+              .putLong(3 * Long.BYTES, 1L);
+
+      root.bind(slots, 2);
+      assertEquals(1L, schema.getConverter(1, root).toObject(0));
+      assertNull(schema.getConverter(1, root).toObject(1));
+
+      root.clear();
+      slots[0] = null;
+      root.bind(slots, 2);
+      assertEquals(BigDecimal.ONE, schema.getConverter(1, root).toObject(0));
+      assertEquals(
+          new BigDecimal(BigInteger.ONE.shiftLeft(Long.SIZE)),
+          schema.getConverter(1, root).toObject(1));
+
+      root.clear();
+      slots[0] = firstRowOnly;
+      root.bind(slots, 2);
+      assertEquals(1L, schema.getConverter(1, root).toObject(0));
+      assertNull(schema.getConverter(1, root).toObject(1));
     }
   }
 

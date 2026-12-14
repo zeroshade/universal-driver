@@ -54,6 +54,18 @@ public sealed class FixedColumnConverterTest
     }
 
     [SnowflakeFact(RetriesCount = RetriesCount.NoRetries)]
+    public void DecimalBatchValueInTheLongRangeRoundsToFloatingPointAsALongDoes()
+    {
+        // Not exactly representable as a double or a float.
+        const long Value = 4611686018427387903;
+        _converter.Bind(UnitBatches.Decimals(Value));
+        var fromDecimal = (_converter.Get<double>(0), _converter.Get<float>(0));
+        _converter.Bind(UnitBatches.Int64(Value));
+
+        Assert.Equal((_converter.Get<double>(0), _converter.Get<float>(0)), fromDecimal);
+    }
+
+    [SnowflakeFact(RetriesCount = RetriesCount.NoRetries)]
     public void DecimalBatchValueAtTheLongRangeLimitsIsALong()
     {
         var belowLong = (decimal)long.MinValue - 1;

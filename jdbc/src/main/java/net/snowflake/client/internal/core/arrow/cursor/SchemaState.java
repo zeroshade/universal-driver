@@ -12,6 +12,7 @@ import net.snowflake.client.internal.core.arrow.converters.ArrowVectorConverterU
 import net.snowflake.client.internal.core.arrow.converters.DataConversionContext;
 import net.snowflake.client.internal.core.arrow.vector.Column;
 import net.snowflake.client.internal.core.arrow.vector.Column.Field;
+import net.snowflake.client.internal.core.arrow.vector.Column.PhysicalKind;
 import net.snowflake.client.internal.core.arrow.vector.ColumnBatch;
 import net.snowflake.client.internal.util.SnowflakeUtil;
 
@@ -30,13 +31,13 @@ public final class SchemaState {
   private int[] columnTypes;
   private int[] columnScales;
   private ArrowVectorConverter[] converterCache;
+  private boolean[] batchDependentFixedColumns;
+  private ArrowVectorConverter[] wideFixedConverterCache;
 
   /**
-   * The batch {@link #converterCache} was built against. A converter holds the {@link Column} it
-   * reads, so the cache survives only as long as the root does. The native reader rebinds one tree
-   * for the whole result set, so this stays the same instance and the converters are built once;
-   * readers that hand out a fresh root per batch drop the cache instead of returning a converter
-   * pointed at the previous batch.
+   * The batch the cached converters were built against. A converter holds the {@link Column} it
+   * reads. The native reader rebinds one tree for the whole result set, so converters can be reused;
+   * readers that hand out a fresh root per batch drop the caches.
    */
   private ColumnBatch cachedRoot;
 
@@ -57,6 +58,12 @@ public final class SchemaState {
       SnowflakeType logicalType = ArrowVectorConverterUtil.getSnowflakeTypeFromFieldMetadata(field);
       columnTypes[i] = SnowflakeUtil.toSqlType(logicalType);
       columnScales[i] = readScale(field);
+      if (logicalType == SnowflakeType.FIXED && field.getPhysicalKind() == PhysicalKind.DECIMAL128) {
+        if (batchDependentFixedColumns == null) {
+          batchDependentFixedColumns = new boolean[fields.size()];
+        }
+        batchDependentFixedColumns[i] = true;
+      }
     }
   }
 
@@ -114,15 +121,23 @@ public final class SchemaState {
       clearConverterCache();
       cachedRoot = root;
     }
-    ArrowVectorConverter cached = converterCache[index];
-    if (cached != null) {
-      return cached;
+    ArrowVectorConverter[] cache = converterCache;
+    // Rebinding may change which converter applies without changing the Arrow schema.
+    if (batchDependentFixedColumns != null
+        && batchDependentFixedColumns[index]
+        && !root.column(index).decimalsFitInLong()) {
+      if (wideFixedConverterCache == null) {
+        wideFixedConverterCache = new ArrowVectorConverter[converterCache.length];
+      }
+      cache = wideFixedConverterCache;
+    }
+    ArrowVectorConverter converter = cache[index];
+    if (converter != null) {
+      return converter;
     }
     try {
-      Column vector = root.column(index);
-      ArrowVectorConverter converter =
-          ArrowVectorConverterUtil.initConverter(vector, context, index);
-      converterCache[index] = converter;
+      converter = ArrowVectorConverterUtil.initConverter(root.column(index), context, index);
+      cache[index] = converter;
       return converter;
     } catch (SFSQLException e) {
       throw SFSQLException.fromErrorCode(
@@ -134,6 +149,9 @@ public final class SchemaState {
     if (converterCache != null) {
       Arrays.fill(converterCache, null);
     }
+    if (wideFixedConverterCache != null) {
+      Arrays.fill(wideFixedConverterCache, null);
+    }
   }
 
   boolean hasCachedConverter(int columnIndex) {
@@ -141,13 +159,16 @@ public final class SchemaState {
     return converterCache != null
         && index >= 0
         && index < converterCache.length
-        && converterCache[index] != null;
+        && (converterCache[index] != null
+            || (wideFixedConverterCache != null && wideFixedConverterCache[index] != null));
   }
 
   public void reset() {
     clearConverterCache();
     cachedRoot = null;
     converterCache = null;
+    batchDependentFixedColumns = null;
+    wideFixedConverterCache = null;
     columnNames = null;
     columnTypes = null;
     columnScales = null;

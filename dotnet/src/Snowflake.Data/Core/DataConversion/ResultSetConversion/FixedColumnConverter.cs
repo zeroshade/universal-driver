@@ -96,14 +96,22 @@ internal sealed class FixedColumnConverter :
     double IValueReader<double>.Read(int row)
     {
         ThrowIfNull(row, typeof(double));
-        return _physicalType == PhysicalType.Decimal128 ? (double)ReadInt128(row) : ReadInt64(row, typeof(double));
+        return _physicalType == PhysicalType.Decimal128 ? ToDouble(ReadInt128(row)) : ReadInt64(row, typeof(double));
     }
 
     float IValueReader<float>.Read(int row)
     {
         ThrowIfNull(row, typeof(float));
-        return _physicalType == PhysicalType.Decimal128 ? (float)ReadInt128(row) : ReadInt64(row, typeof(float));
+        return _physicalType == PhysicalType.Decimal128 ? ToSingle(ReadInt128(row)) : ReadInt64(row, typeof(float));
     }
+
+    // A Decimal128 batch can hold values an Int64 batch would have carried. Before .NET 11
+    // BigInteger truncates where long rounds to nearest, so those values go through long.
+    private static double ToDouble(BigInteger value) =>
+        value >= long.MinValue && value <= long.MaxValue ? (long)value : (double)value;
+
+    private static float ToSingle(BigInteger value) =>
+        value >= long.MinValue && value <= long.MaxValue ? (long)value : (float)value;
 
     // TODO(SNOW-4483010) future milestone: format with the culture the client configures instead of always the invariant one.
     string IValueReader<string>.Read(int row)

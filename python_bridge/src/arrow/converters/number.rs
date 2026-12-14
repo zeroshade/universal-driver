@@ -13,6 +13,7 @@ use super::Column;
 use super::decode::PyMaterializer;
 use super::numpy::NumpyProvider;
 use crate::arrow::converters::util::{IntColumn, IntColumn64, py_decimal_from_coeff_exp, py_none};
+use crate::arrow::fixed_i64::decimal128_fits_i64;
 use crate::arrow::plan::SnowflakeFieldType;
 use crate::arrow::scaled_f64::scaled_f64;
 
@@ -58,17 +59,29 @@ pub(super) fn from_column(
     numpy: Arc<NumpyProvider>,
     use_numpy: bool,
 ) -> PyResult<Column> {
-    if scale == 0 && !use_numpy && is_i64_width(array) {
+    let use_i64_fast_path = scale == 0 && !use_numpy;
+    if use_i64_fast_path && is_i64_width(array) {
         return Ok(Column::NumberI64(NumberI64Column {
             values: IntColumn64::from_fixed(array, field_type)?,
         }));
     }
     let values = IntColumn::from_fixed(array, field_type)?;
-    // Numpy FIXED uses the same scale split as Python FIXED, but only on
-    // integer physical widths: scale 0 is numpy.int64, scale > 0 is
-    // numpy.float64. Decimal128 stays on the Python path because the
-    // unscaled value can exceed int64 and float64 cannot carry 38 digits.
-    if use_numpy && !matches!(values, IntColumn::Decimal128(_)) {
+    let fits_i64 = match &values {
+        // Scaled Python Decimal already uses the same materializer for either width.
+        IntColumn::Decimal128(array) => {
+            (use_i64_fast_path || use_numpy) && decimal128_fits_i64(array)
+        }
+        _ => true,
+    };
+    if use_i64_fast_path
+        && fits_i64
+        && let IntColumn::Decimal128(array) = values
+    {
+        return Ok(Column::NumberI64(NumberI64Column {
+            values: IntColumn64::NarrowedDecimal128(array),
+        }));
+    }
+    if use_numpy && fits_i64 {
         if scale == 0 {
             return Ok(Column::NumberNumpyInt(NumberColumn {
                 values,
@@ -429,20 +442,60 @@ mod tests {
     }
 
     #[test]
-    fn scale_gt0_decimal128_stays_python_decimal_with_numpy() {
+    fn in_range_decimal128_matches_int64_with_and_without_numpy() {
+        Python::initialize();
+        let schema = Schema::empty();
+        let ints = vec![Some(i64::MIN), Some(123), None, Some(i64::MAX)];
+        let integer: ArrayRef = Arc::new(Int64Array::from(ints.clone()));
+
+        Python::attach(|py| {
+            for context in [
+                ConversionContext::new(&schema).unwrap(),
+                ConversionContext::with_numpy(&schema).unwrap(),
+            ] {
+                for scale in [0, 5] {
+                    let decimal: ArrayRef = Arc::new(
+                        Decimal128Array::from(
+                            ints.iter().map(|n| n.map(i128::from)).collect::<Vec<_>>(),
+                        )
+                        .with_precision_and_scale(20, scale)
+                        .unwrap(),
+                    );
+                    let field_type = number(scale as u32, 20);
+                    let expected = context
+                        .converter_from_column(&integer, &field_type)
+                        .unwrap();
+                    let actual = context
+                        .converter_from_column(&decimal, &field_type)
+                        .unwrap();
+                    for row in 0..ints.len() {
+                        let expected = expected.to_py(py, row).unwrap();
+                        let actual = actual.to_py(py, row).unwrap();
+                        assert!(actual.get_type().is(expected.get_type()));
+                        assert!(actual.eq(&expected).unwrap());
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn scale_gt0_out_of_range_decimal128_stays_python_decimal_with_numpy() {
         Python::initialize();
         let context = ConversionContext::with_numpy(&Schema::empty()).unwrap();
         let array: ArrayRef = Arc::new(
-            Decimal128Array::from(vec![Some(123)])
-                .with_precision_and_scale(38, 2)
+            Decimal128Array::from(vec![Some(123), None, Some(i128::from(i64::MIN) - 1)])
+                .with_precision_and_scale(20, 2)
                 .unwrap(),
         );
         let column = context
-            .converter_from_column(&array, &number(2, 38))
+            .converter_from_column(&array, &number(2, 20))
             .unwrap();
 
         Python::attach(|py| {
             assert_py_decimal(&column.to_py(py, 0).unwrap(), "1.23");
+            assert_py_none(&column.to_py(py, 1).unwrap());
+            assert_py_decimal(&column.to_py(py, 2).unwrap(), "-92233720368547758.09");
         });
     }
 

@@ -71,6 +71,8 @@ pub(super) enum IntColumn64 {
     I16(Int16Array),
     I32(Int32Array),
     I64(Int64Array),
+    // Keep the source buffer after checking that all valid values fit in i64.
+    NarrowedDecimal128(Decimal128Array),
 }
 
 impl IntColumn64 {
@@ -90,6 +92,12 @@ impl IntColumn64 {
             Self::I16(array) => read_widened_i64(array, row),
             Self::I32(array) => read_widened_i64(array, row),
             Self::I64(array) => read_widened_i64(array, row),
+            Self::NarrowedDecimal128(array) => {
+                if array.is_null(row) {
+                    return Err(NullValueSnafu.build());
+                }
+                Ok(array.value(row) as i64)
+            }
         }
     }
 }

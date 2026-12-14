@@ -2,6 +2,7 @@ mod async_iterator;
 mod batch_converter;
 mod converters;
 mod error;
+mod fixed_i64;
 mod iterator;
 mod plan;
 mod scaled_f64;

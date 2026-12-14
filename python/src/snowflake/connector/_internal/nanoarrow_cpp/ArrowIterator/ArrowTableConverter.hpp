@@ -34,6 +34,8 @@ class ArrowTableConverter {
   void convertIfNeeded(ArrowSchema* columnSchema, ArrowArrayView* columnArray);
 
  private:
+  void narrowFixedNumberColumnToInt64(ArrowSchema* schema, ArrowArrayView* columnArray);
+
   void convertScaledFixedNumberColumn_nanoarrow(ArrowSchemaView* field, ArrowArrayView* columnArray, unsigned int scale);
 
   void convertScaledFixedNumberColumnToDecimalColumn_nanoarrow(ArrowSchemaView* field, ArrowArrayView* columnArray, unsigned int scale);

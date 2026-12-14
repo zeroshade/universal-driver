@@ -10,6 +10,7 @@
 #include "DateConverter.hpp"
 #include "DecFloatConverter.hpp"
 #include "DecimalConverter.hpp"
+#include "FixedInt64.hpp"
 #include "FixedSizeListConverter.hpp"
 #include "FloatConverter.hpp"
 #include "IntConverter.hpp"
@@ -73,29 +74,29 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
         precision = std::stoi(std::string(precisionString.data, precisionString.size_bytes));
       }
 
-      switch (schemaView.type) {
-#define _SF_INIT_FIXED_CONVERTER(ARROW_TYPE)                                                       \
-  case ArrowType::ARROW_TYPE: {                                                                    \
-    if (scale > 0) {                                                                               \
-      if (useNumpy) {                                                                              \
-        converter = std::make_shared<sf::NumpyDecimalConverter>(array, precision, scale, context); \
-      } else {                                                                                     \
-        converter = std::make_shared<sf::DecimalFromIntConverter>(array, precision, scale);        \
-      }                                                                                            \
-    } else {                                                                                       \
-      if (useNumpy) {                                                                              \
-        converter = std::make_shared<sf::NumpyIntConverter>(array, context);                       \
-      } else {                                                                                     \
-        converter = std::make_shared<sf::IntConverter>(array);                                     \
-      }                                                                                            \
-    }                                                                                              \
-    break;                                                                                         \
-  }
-        _SF_INIT_FIXED_CONVERTER(NANOARROW_TYPE_INT8)
-        _SF_INIT_FIXED_CONVERTER(NANOARROW_TYPE_INT16)
-        _SF_INIT_FIXED_CONVERTER(NANOARROW_TYPE_INT32)
-        _SF_INIT_FIXED_CONVERTER(NANOARROW_TYPE_INT64)
-#undef _SF_INIT_FIXED_CONVERTER
+      ArrowType type = schemaView.type;
+      if (type == NANOARROW_TYPE_DECIMAL128 && decimal128FitsInt64(array)) {
+        type = NANOARROW_TYPE_INT64;
+      }
+      switch (type) {
+        case NANOARROW_TYPE_INT8:
+        case NANOARROW_TYPE_INT16:
+        case NANOARROW_TYPE_INT32:
+        case NANOARROW_TYPE_INT64:
+          if (scale > 0) {
+            if (useNumpy) {
+              converter = std::make_shared<sf::NumpyDecimalConverter>(array, precision, scale, context);
+            } else {
+              converter = std::make_shared<sf::DecimalFromIntConverter>(array, precision, scale);
+            }
+          } else {
+            if (useNumpy) {
+              converter = std::make_shared<sf::NumpyIntConverter>(array, context);
+            } else {
+              converter = std::make_shared<sf::IntConverter>(array);
+            }
+          }
+          break;
 
         case ArrowType::NANOARROW_TYPE_DECIMAL128: {
           converter = std::make_shared<sf::DecimalFromDecimalConverter>(context, array, scale);

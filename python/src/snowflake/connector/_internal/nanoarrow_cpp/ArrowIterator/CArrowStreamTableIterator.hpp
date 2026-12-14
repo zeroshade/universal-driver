@@ -81,9 +81,9 @@ class CArrowStreamTableIterator {
    * has been loaded—making it safe to call for empty result sets
    * (e.g. to build an empty PyArrow table with the correct column types).
    *
-   * Internally synthesises a zero-row batch and runs it through
-   * ArrowTableConverter so the schema matches what non-empty results
-   * would produce.
+   * Runs a zero-row batch through ArrowTableConverter to get the empty-result
+   * types. Value-dependent conversions can produce a different schema for
+   * non-empty batches.
    *
    * Ownership transfers to the caller via _import_from_c().
    */

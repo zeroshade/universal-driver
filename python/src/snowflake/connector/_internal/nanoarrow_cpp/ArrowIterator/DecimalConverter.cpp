@@ -4,6 +4,7 @@
 #include <mutex>
 #include <string>
 
+#include "FixedInt64.hpp"
 #include "Python/Common.hpp"
 #include "Python/Helpers.hpp"
 
@@ -32,7 +33,7 @@ PyObject* DecimalFromIntConverter::toPyObject(int64_t rowIndex) const {
   if (ArrowArrayViewIsNull(m_array, rowIndex)) {
     Py_RETURN_NONE;
   }
-  int64_t val = ArrowArrayViewGetIntUnsafe(m_array, rowIndex);
+  int64_t val = getFixedInt64(m_array, rowIndex);
   py::UniqueRef decimal(PyObject_CallFunction(m_pyDecimalConstructor.get(), "L", val));
   return PyObject_CallMethod(decimal.get(), "scaleb", "i", -m_scale);
 }
@@ -45,7 +46,7 @@ PyObject* NumpyDecimalConverter::toPyObject(int64_t rowIndex) const {
   if (ArrowArrayViewIsNull(m_array, rowIndex)) {
     Py_RETURN_NONE;
   }
-  int64_t val = ArrowArrayViewGetIntUnsafe(m_array, rowIndex);
+  int64_t val = getFixedInt64(m_array, rowIndex);
   return PyObject_CallMethod(m_context, "FIXED_to_numpy_float64", "Li", val, m_scale);
 }
 

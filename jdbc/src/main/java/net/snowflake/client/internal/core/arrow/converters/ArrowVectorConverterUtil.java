@@ -41,7 +41,10 @@ public final class ArrowVectorConverterUtil {
     }
     SnowflakeType st = getSnowflakeTypeFromFieldMetadata(vector.getField());
 
-    if (type == PhysicalKind.DECIMAL128) {
+    // JSON NUMBER uses the declared precision for its storage width. Keep the JDBC conversions
+    // that applied when the same batch was stored as Int64.
+    if (type == PhysicalKind.DECIMAL128
+        && (st != SnowflakeType.FIXED || !vector.decimalsFitInLong())) {
       return new DecimalToScaledFixedConverter(vector, idx, context);
     }
 
@@ -81,6 +84,7 @@ public final class ArrowVectorConverterUtil {
               }
               return new IntToScaledFixedConverter(vector, idx, context, sfScale);
             case INT64:
+            case DECIMAL128:
               if (sfScale == 0) {
                 return new BigIntToFixedConverter(vector, idx, context);
               }

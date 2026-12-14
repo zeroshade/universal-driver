@@ -1,10 +1,12 @@
 package net.snowflake.client.internal.core.arrow.converters;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.math.BigDecimal;
 import java.sql.SQLException;
 import java.util.Collections;
 import java.util.HashMap;
@@ -159,8 +161,7 @@ class ArrowVectorConverterUtilTest extends BaseConverterTest {
     try (Column int8 = ColumnBuilder.of("c", PhysicalKind.INT8, fixedScaled);
         Column int16 = ColumnBuilder.of("c", PhysicalKind.INT16, fixedScaled);
         Column int32 = ColumnBuilder.of("c", PhysicalKind.INT32, fixedScaled);
-        Column int64 = ColumnBuilder.of("c", PhysicalKind.INT64, fixedScaled);
-        Column dec128 = ColumnBuilder.of("c", PhysicalKind.DECIMAL128, fixedScaled)) {
+        Column int64 = ColumnBuilder.of("c", PhysicalKind.INT64, fixedScaled)) {
       assertInstanceOf(
           TinyIntToScaledFixedConverter.class,
           ArrowVectorConverterUtil.initConverter(int8, this, 0));
@@ -172,9 +173,6 @@ class ArrowVectorConverterUtilTest extends BaseConverterTest {
       assertInstanceOf(
           BigIntToScaledFixedConverter.class,
           ArrowVectorConverterUtil.initConverter(int64, this, 0));
-      assertInstanceOf(
-          DecimalToScaledFixedConverter.class,
-          ArrowVectorConverterUtil.initConverter(dec128, this, 0));
     }
 
     for (String structuredType : new String[] {"MAP", "ARRAY", "OBJECT", "CHAR", "ANY"}) {
@@ -184,6 +182,98 @@ class ArrowVectorConverterUtilTest extends BaseConverterTest {
             VarCharConverter.class, ArrowVectorConverterUtil.initConverter(col, this, 0));
       }
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void shouldConvertLongSizedScaleZeroDecimalsLikeInt64(boolean treatDecimalAsInt) {
+    DataConversionContext context =
+        new DataConversionContext() {
+          @Override
+          public boolean isTreatDecimalAsInt() {
+            return false;
+          }
+
+          @Override
+          public boolean isArrowTreatDecimalAsInt() {
+            return treatDecimalAsInt;
+          }
+        };
+    Map<String, String> meta = fixedMeta(38, 0);
+    try (Column ints = ColumnBuilder.of("c", PhysicalKind.INT64, meta);
+        Column decimals = ColumnBuilder.decimal("c", 38, 0, meta)) {
+      Long[] values = {1L, null, Long.MIN_VALUE, Long.MAX_VALUE};
+      for (int i = 0; i < values.length; i++) {
+        Long value = values[i];
+        if (value == null) {
+          ColumnBuilder.setNull(ints, i);
+          ColumnBuilder.setNull(decimals, i);
+        } else {
+          ColumnBuilder.set(ints, i, value.longValue());
+          ColumnBuilder.set(decimals, i, BigDecimal.valueOf(value));
+        }
+      }
+
+      ArrowVectorConverter expected = ArrowVectorConverterUtil.initConverter(ints, context, 0);
+      ArrowVectorConverter actual = ArrowVectorConverterUtil.initConverter(decimals, context, 0);
+      for (int i = 0; i < values.length; i++) {
+        assertFixedValuesMatch(expected, actual, i);
+        assertEquals(expected.toLong(i), actual.toLong(i));
+      }
+      assertEquals(expected.toInt(0), actual.toInt(0));
+    }
+  }
+
+  @Test
+  void shouldConvertLongSizedScaledDecimalsLikeInt64() {
+    Map<String, String> meta = fixedMeta(20, 2);
+    try (Column ints = ColumnBuilder.of("c", PhysicalKind.INT64, meta);
+        Column decimals = ColumnBuilder.decimal("c", 20, 2, meta)) {
+      long[] unscaled = {1234, -5678};
+      for (int i = 0; i < unscaled.length; i++) {
+        ColumnBuilder.set(ints, i, unscaled[i]);
+        ColumnBuilder.set(decimals, i, BigDecimal.valueOf(unscaled[i], 2));
+      }
+
+      ArrowVectorConverter expected = ArrowVectorConverterUtil.initConverter(ints, this, 0);
+      ArrowVectorConverter actual = ArrowVectorConverterUtil.initConverter(decimals, this, 0);
+      for (int i = 0; i < unscaled.length; i++) {
+        assertFixedValuesMatch(expected, actual, i);
+      }
+      SFSQLException expectedFailure = assertThrows(SFSQLException.class, () -> expected.toLong(0));
+      SFSQLException actualFailure = assertThrows(SFSQLException.class, () -> actual.toLong(0));
+      assertEquals(expectedFailure.getMessage(), actualFailure.getMessage());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"9223372036854775808", "-9223372036854775809"})
+  void shouldKeepDecimalConversionsForWholeColumnWhenAValueExceedsLongRange(String wideValue) {
+    Map<String, String> meta = fixedMeta(38, 0);
+    BigDecimal wide = new BigDecimal(wideValue);
+    try (Column decimals = ColumnBuilder.decimal("c", 38, 0, meta)) {
+      ColumnBuilder.set(decimals, 0, BigDecimal.ONE);
+      ColumnBuilder.set(decimals, 1, wide);
+
+      ArrowVectorConverter converter = ArrowVectorConverterUtil.initConverter(decimals, this, 0);
+      assertEquals(BigDecimal.ONE, converter.toObject(0));
+      assertEquals(1, converter.toLong(0));
+      assertArrayEquals(new byte[] {1}, converter.toBytes(0));
+      assertEquals(wide, converter.toObject(1));
+      assertEquals(wide, converter.toBigDecimal(1));
+      assertEquals(wideValue, converter.toString(1));
+      assertArrayEquals(wide.unscaledValue().toByteArray(), converter.toBytes(1));
+      assertThrows(SFSQLException.class, () -> converter.toLong(1));
+    }
+  }
+
+  private static void assertFixedValuesMatch(
+      ArrowVectorConverter expected, ArrowVectorConverter actual, int row) {
+    assertEquals(expected.isNull(row), actual.isNull(row));
+    assertEquals(expected.toObject(row), actual.toObject(row));
+    assertEquals(expected.toBigDecimal(row), actual.toBigDecimal(row));
+    assertEquals(expected.toString(row), actual.toString(row));
+    assertArrayEquals(expected.toBytes(row), actual.toBytes(row));
   }
 
   @Test

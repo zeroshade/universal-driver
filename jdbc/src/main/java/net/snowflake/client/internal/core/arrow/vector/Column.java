@@ -75,6 +75,7 @@ public final class Column implements AutoCloseable {
   private static final int VALIDITY_SLOT = 0;
   private static final int OFFSETS_SLOT = 1;
   private static final int VALUES_SLOT = 2;
+  private static final int DECIMAL128_BYTES = 2 * Long.BYTES;
 
   @Getter private final Field field;
   private final List<Column> children;
@@ -86,6 +87,7 @@ public final class Column implements AutoCloseable {
   int filledThrough;
   boolean nativeBound;
   private boolean closed;
+  private Boolean decimalsFitInLong;
 
   Column(Field field, List<Column> children) {
     this.field = field;
@@ -175,14 +177,44 @@ public final class Column implements AutoCloseable {
     return value;
   }
 
+  /** Whether the unscaled, non-null Decimal128 values in this binding fit in a signed long. */
+  public boolean decimalsFitInLong() {
+    checkOpen();
+    if (decimalsFitInLong == null) {
+      decimalsFitInLong = checkDecimalWidth();
+    }
+    return decimalsFitInLong;
+  }
+
+  private boolean checkDecimalWidth() {
+    for (int index = 0; index < valueCount; index++) {
+      if (isNull(index)) {
+        continue;
+      }
+      int offset = index * DECIMAL128_BYTES;
+      long low = values.getLong(offset);
+      long high = values.getLong(offset + Long.BYTES);
+      if (high != (low >> (Long.SIZE - 1))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Reads an Int64 FIXED value or the low word of a Decimal128 known to fit in a long. */
+  public long getUnscaledLong(int index) {
+    checkOpen();
+    int width = field.physicalKind == PhysicalKind.DECIMAL128 ? DECIMAL128_BYTES : Long.BYTES;
+    return values.getLong(index * width);
+  }
+
   public BigDecimal getDecimal(int index) {
     if (isNull(index)) {
       return null;
     }
-    int width = 16;
-    byte[] bigEndian = new byte[width];
-    for (int offset = 0; offset < width; offset++) {
-      bigEndian[width - 1 - offset] = values.get(index * width + offset);
+    byte[] bigEndian = new byte[DECIMAL128_BYTES];
+    for (int offset = 0; offset < DECIMAL128_BYTES; offset++) {
+      bigEndian[DECIMAL128_BYTES - 1 - offset] = values.get(index * DECIMAL128_BYTES + offset);
     }
     return new BigDecimal(new BigInteger(bigEndian), field.scale);
   }
@@ -223,6 +255,7 @@ public final class Column implements AutoCloseable {
     }
     valueCount = rows;
     nativeBound = true;
+    decimalsFitInLong = null;
     int next = slot + BUFFERS_PER_NODE;
     for (Column child : children) {
       next = child.bind(slots, next, childRows(rows));
@@ -241,6 +274,7 @@ public final class Column implements AutoCloseable {
 
   void setValueCountWithChildren(int count) {
     valueCount = count;
+    decimalsFitInLong = null;
     for (Column child : children) {
       child.setValueCountWithChildren(childRows(count));
     }
@@ -335,6 +369,7 @@ public final class Column implements AutoCloseable {
     valueCount = 0;
     validity = null;
     nativeBound = false;
+    decimalsFitInLong = null;
     values = emptyValues();
     filledThrough = 0;
     offsets = field.physicalKind.isVariableWidth() ? emptyOffsets() : emptyValues();
