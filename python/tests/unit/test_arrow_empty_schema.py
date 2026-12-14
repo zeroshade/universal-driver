@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from snowflake.connector import constants as type_codes
+from snowflake.connector._internal.arrow import ArrowTableIterator
 from snowflake.connector._internal.arrow_stream_utils import collect_arrow_table
 
 
@@ -15,7 +16,7 @@ pd = pytest.importorskip("pandas")
 
 
 def _empty_iterator(schema: pa.Schema) -> MagicMock:
-    iterator = MagicMock()
+    iterator = MagicMock(spec=ArrowTableIterator)
     iterator.collect_batches.return_value = []
     iterator.get_converted_schema.return_value = schema
     return iterator
@@ -110,7 +111,7 @@ def test_empty_result_without_description_keeps_converted_schema() -> None:
 def test_non_empty_result_keeps_time_zone() -> None:
     schema = pa.schema([pa.field("LTZ", pa.timestamp("ns", tz="UTC"))])
     batch = pa.RecordBatch.from_arrays([pa.array([0], type=schema.field(0).type)], schema=schema)
-    iterator = MagicMock()
+    iterator = MagicMock(spec=ArrowTableIterator)
     iterator.collect_batches.return_value = [batch]
 
     table = collect_arrow_table(iterator, [SimpleNamespace(type_code=type_codes.TIMESTAMP_LTZ)])

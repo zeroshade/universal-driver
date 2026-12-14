@@ -20,12 +20,12 @@ pub(super) enum DecimalWidth {
 }
 
 impl DecimalWidth {
-    pub(super) fn resolve(batches: &[RecordBatch]) -> Result<Vec<Self>, PlanError> {
-        let Some((first, others)) = batches.split_first() else {
-            return Ok(Vec::new());
-        };
-        for batch in others {
-            validate_fields(first.schema_ref(), batch.schema_ref())?;
+    pub(super) fn resolve(
+        wire_schema: &SchemaRef,
+        batches: &[RecordBatch],
+    ) -> Result<Vec<Self>, PlanError> {
+        for batch in batches {
+            validate_fields(wire_schema, batch.schema_ref())?;
         }
 
         let mut widths = Vec::new();

@@ -211,8 +211,11 @@ cdef class ArrowStreamTableIterator:
         try:
             return list(self)
         except BaseException:
-            self.iterator.get().failCollection()
+            self._mark_collection_failed()
             raise
+
+    def _mark_collection_failed(self):
+        self.iterator.get().failCollection()
 
     def get_converted_schema(self):
         cdef uintptr_t schema_ptr = self.iterator.get().getConvertedSchemaPtr()

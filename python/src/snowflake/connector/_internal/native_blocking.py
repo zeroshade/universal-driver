@@ -230,6 +230,9 @@ class OffloadedTableIterator(_OffloadedIterator):
     def collect_batches(self) -> list[Any]:
         return self._offload(self._iterator.collect_batches)
 
+    def _mark_collection_failed(self) -> None:
+        self._iterator._mark_collection_failed()
+
     def get_converted_schema(self) -> Any:
         return self._iterator.get_converted_schema()
 

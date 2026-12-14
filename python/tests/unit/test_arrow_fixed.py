@@ -16,6 +16,7 @@ from snowflake.connector._internal.arrow_stream_utils import (
     create_row_iterator,
     create_table_iterator,
 )
+from snowflake.connector._internal.native_blocking import OffloadedTableIterator
 from snowflake.connector.errors import InterfaceError
 from tests.helpers.arrow_stream import ArrowArrayStream
 
@@ -417,6 +418,34 @@ def test_failed_collection_drain_permanently_fails_iterator(use_core_arrow):
         assert iterator.collect_batches() == []
         with pytest.raises(StopIteration):
             next(iterator)
+    finally:
+        del iterator
+
+
+@pytest.mark.parametrize("offloaded", [False, True], ids=["direct", "offloaded"])
+def test_failed_table_assembly_permanently_fails_iterator(use_core_arrow, offloaded):
+    timestamp_type = pa.struct([("epoch", pa.int64()), ("fraction", pa.int32())])
+    field = pa.field("ts", timestamp_type, metadata={"logicalType": "TIMESTAMP_NTZ", "scale": "9"})
+    schema = pa.schema([field])
+    # The later timestamp fits only at microsecond precision, so its converted schema differs.
+    batches = [
+        pa.record_batch([pa.array([{"epoch": epoch, "fraction": 123_456_000}], type=timestamp_type)], schema=schema)
+        for epoch in (1_705_314_600, 253_402_300_799)
+    ]
+    stream = _export_batches(*batches)
+    iterator = create_table_iterator(
+        ctypes.addressof(stream), context=ArrowConverterContext(), use_core_arrow=use_core_arrow
+    )
+    if offloaded:
+        iterator = OffloadedTableIterator(iterator)
+
+    try:
+        with pytest.raises(pa.ArrowInvalid, match="Schema at index 1 was different"):
+            collect_arrow_table(iterator)
+        with pytest.raises(InterfaceError, match="earlier Arrow batch collection failed"):
+            collect_arrow_table(iterator)
+        with pytest.raises(InterfaceError, match="earlier Arrow batch collection failed"):
+            next(iterator, None)
     finally:
         del iterator
 

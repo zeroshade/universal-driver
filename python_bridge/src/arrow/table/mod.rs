@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use arrow::array::ArrayRef;
-use arrow::datatypes::{DataType, Field, FieldRef, Schema, TimeUnit};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use snafu::ResultExt;
 
@@ -46,9 +46,10 @@ impl TableConverter {
 
     pub(super) fn convert_collected_batches(
         &self,
+        wire_schema: &SchemaRef,
         batches: Vec<RecordBatch>,
     ) -> Result<Vec<RecordBatch>, PlanError> {
-        let widths = DecimalWidth::resolve(&batches)?;
+        let widths = DecimalWidth::resolve(wire_schema, &batches)?;
         batches
             .into_iter()
             .map(|batch| self.convert_batch_with_widths(batch, &widths))

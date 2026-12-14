@@ -139,6 +139,10 @@ impl ArrowStreamTableIterator {
             .map_err(|err| wrap_row_conversion(py, err))
     }
 
+    fn _mark_collection_failed(&mut self) {
+        self.collection_failed = true;
+    }
+
     fn get_converted_schema(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.converted_schema(py)
             .map_err(|err| wrap_row_conversion(py, err))
@@ -198,7 +202,9 @@ impl ArrowStreamTableIterator {
             batches.push(batch);
         }
         drop(stream);
-        Ok(self.converter.convert_collected_batches(batches)?)
+        Ok(self
+            .converter
+            .convert_collected_batches(&self.wire_schema, batches)?)
     }
 
     fn check_collection_failure(&self) -> PyResult<()> {
@@ -565,7 +571,7 @@ mod tests {
             )
             .unwrap();
             let error = converter
-                .convert_collected_batches(vec![wide.clone(), unrelated])
+                .convert_collected_batches(wide.schema_ref(), vec![wide.clone(), unrelated])
                 .unwrap_err();
             assert!(
                 error
@@ -577,13 +583,41 @@ mod tests {
     }
 
     #[test]
+    fn collection_checks_first_non_empty_batch_against_wire_schema() {
+        let coefficient = i128::from(i64::MAX) + 1;
+        let matching = fixed_decimal_batch(coefficient, 2);
+        let collect = |batch| {
+            let schema = matching.schema();
+            let reader = RecordBatchIterator::new(
+                [Ok(RecordBatch::new_empty(Arc::clone(&schema))), Ok(batch)],
+                schema,
+            );
+            ArrowStreamTableIterator::from_stream(
+                RowStream::from_reader(Box::new(reader)),
+                None,
+                false,
+                false,
+            )
+            .take_converted_batches()
+        };
+
+        let error = collect(fixed_decimal_batch(coefficient, 3)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("incompatible Arrow batch field metadata at column 0"),
+            "{error}"
+        );
+        assert_eq!(collect(matching.clone()).unwrap(), vec![matching]);
+    }
+
+    #[test]
     fn collection_rejects_scale_changes_in_narrow_decimal_batches() {
+        let first = fixed_decimal_batch(12345, 2);
+        let schema = first.schema();
         let converter = TableConverter::new(true, false, None);
         let error = converter
-            .convert_collected_batches(vec![
-                fixed_decimal_batch(12345, 2),
-                fixed_decimal_batch(67890, 3),
-            ])
+            .convert_collected_batches(&schema, vec![first, fixed_decimal_batch(67890, 3)])
             .unwrap_err();
         assert!(
             error
@@ -596,12 +630,11 @@ mod tests {
     #[test]
     fn collection_rejects_scale_changes_without_exposing_coefficients() {
         let coefficient = 123_456_789_012_345_678_901_234_567_890_i128;
+        let first = fixed_decimal_batch(coefficient, 0);
+        let schema = first.schema();
         let converter = TableConverter::new(false, false, None);
         let error = converter
-            .convert_collected_batches(vec![
-                fixed_decimal_batch(coefficient, 0),
-                fixed_decimal_batch(1, 38),
-            ])
+            .convert_collected_batches(&schema, vec![first, fixed_decimal_batch(1, 38)])
             .unwrap_err()
             .to_string();
         assert!(

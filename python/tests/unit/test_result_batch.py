@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from snowflake.connector._internal.arrow import ArrowTableIterator
 from snowflake.connector._internal.arrow_context import PARAMETER_TIMEZONE
 from snowflake.connector._internal.connection.freezable_proxy import SessionParametersProxy
 from snowflake.connector._internal.protobuf_gen.database_driver_v1_pb2 import ResultChunk
@@ -414,7 +415,7 @@ class TestToArrowEmptyResult:
         pa = pytest.importorskip("pyarrow")
 
         batch = _make_batch(description=[SimpleNamespace(name="TS", type_code=TIMESTAMP_LTZ)])
-        iterator = MagicMock()
+        iterator = MagicMock(spec=ArrowTableIterator)
         iterator.collect_batches.return_value = []
         iterator.get_converted_schema.return_value = pa.schema([pa.field("TS", pa.timestamp("ns", tz="UTC"))])
         with (

@@ -34,7 +34,7 @@ from snowflake.connector._internal.native_blocking import (
 from snowflake.connector._internal.protobuf_gen.proto_exception import (
     ProtoTransportException,
 )
-from snowflake.connector.errors import OperationalError
+from snowflake.connector.errors import InterfaceError, OperationalError
 
 
 requires_real_gevent = pytest.mark.skipif(
@@ -169,13 +169,22 @@ class _Rows:
 class _Batches:
     def __init__(self, batches: list[Any]) -> None:
         self._batches = iter(batches)
+        self._collection_failed = False
         self.schema_calls = 0
 
     def __iter__(self) -> _Batches:
         return self
 
     def __next__(self) -> Any:
+        if self._collection_failed:
+            raise InterfaceError(msg="An earlier Arrow batch collection failed")
         return next(self._batches)
+
+    def collect_batches(self) -> list[Any]:
+        return list(self)
+
+    def _mark_collection_failed(self) -> None:
+        self._collection_failed = True
 
     def get_converted_schema(self) -> str:
         self.schema_calls += 1

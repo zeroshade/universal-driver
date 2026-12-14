@@ -248,7 +248,11 @@ def collect_arrow_table(
     """
     batches = table_iterator.collect_batches()
     if batches:
-        return pyarrow.Table.from_batches(batches)
+        try:
+            return pyarrow.Table.from_batches(batches)
+        except BaseException:
+            table_iterator._mark_collection_failed()
+            raise
 
     if not force_return_table:
         return None
