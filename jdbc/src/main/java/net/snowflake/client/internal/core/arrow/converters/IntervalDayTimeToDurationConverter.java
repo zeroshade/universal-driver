@@ -6,12 +6,7 @@ import net.snowflake.client.api.resultset.SnowflakeType;
 import net.snowflake.client.internal.api.implementation.exception.SFSQLException;
 import net.snowflake.client.internal.core.arrow.vector.Column;
 
-/**
- * Converter for the {@code INTERVAL DAY TO TIME} logical type. Snowflake materializes the interval
- * as a single {@code Int64} holding the total number of nanoseconds (signed), which this converter
- * renders as a {@link Duration}. Ported verbatim from snowflake-jdbc's {@code
- * IntervalDayTimeToDurationConverter}.
- */
+/** Converts a signed, long-sized interval in nanoseconds to a {@link Duration}. */
 public class IntervalDayTimeToDurationConverter extends AbstractArrowVectorConverter {
 
   private final Column vector;
@@ -28,7 +23,7 @@ public class IntervalDayTimeToDurationConverter extends AbstractArrowVectorConve
     if (isNull(index)) {
       return null;
     }
-    long numNanos = vector.getLong(index);
+    long numNanos = vector.getUnscaledLong(index);
     try {
       int sign = Long.signum(numNanos);
       numNanos = Math.abs(numNanos);

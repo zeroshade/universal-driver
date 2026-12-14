@@ -163,9 +163,10 @@ impl ConversionContext {
                 Arc::clone(&self.numpy),
                 self.use_numpy,
             ),
-            SnowflakeFieldType::IntervalDayTime => interval::day_time_from_column(
+            SnowflakeFieldType::IntervalDayTime { precision } => interval::day_time_from_column(
                 array,
                 field_type,
+                precision,
                 Arc::clone(&self.numpy),
                 self.use_numpy,
             ),

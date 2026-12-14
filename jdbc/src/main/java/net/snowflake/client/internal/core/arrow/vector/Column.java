@@ -201,7 +201,7 @@ public final class Column implements AutoCloseable {
     return true;
   }
 
-  /** Reads an Int64 FIXED value or the low word of a Decimal128 known to fit in a long. */
+  /** Reads an Int64 value or the low word of a Decimal128 known to fit in a long. */
   public long getUnscaledLong(int index) {
     checkOpen();
     int width = field.physicalKind == PhysicalKind.DECIMAL128 ? DECIMAL128_BYTES : Long.BYTES;

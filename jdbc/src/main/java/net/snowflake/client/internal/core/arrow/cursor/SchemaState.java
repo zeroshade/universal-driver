@@ -12,7 +12,6 @@ import net.snowflake.client.internal.core.arrow.converters.ArrowVectorConverterU
 import net.snowflake.client.internal.core.arrow.converters.DataConversionContext;
 import net.snowflake.client.internal.core.arrow.vector.Column;
 import net.snowflake.client.internal.core.arrow.vector.Column.Field;
-import net.snowflake.client.internal.core.arrow.vector.Column.PhysicalKind;
 import net.snowflake.client.internal.core.arrow.vector.ColumnBatch;
 import net.snowflake.client.internal.util.SnowflakeUtil;
 
@@ -31,8 +30,8 @@ public final class SchemaState {
   private int[] columnTypes;
   private int[] columnScales;
   private ArrowVectorConverter[] converterCache;
-  private boolean[] batchDependentFixedColumns;
-  private ArrowVectorConverter[] wideFixedConverterCache;
+  private boolean[] narrowableDecimalColumns;
+  private ArrowVectorConverter[] wideDecimalConverterCache;
 
   /**
    * The batch the cached converters were built against. A converter holds the {@link Column} it
@@ -58,11 +57,11 @@ public final class SchemaState {
       SnowflakeType logicalType = ArrowVectorConverterUtil.getSnowflakeTypeFromFieldMetadata(field);
       columnTypes[i] = SnowflakeUtil.toSqlType(logicalType);
       columnScales[i] = readScale(field);
-      if (logicalType == SnowflakeType.FIXED && field.getPhysicalKind() == PhysicalKind.DECIMAL128) {
-        if (batchDependentFixedColumns == null) {
-          batchDependentFixedColumns = new boolean[fields.size()];
+      if (ArrowVectorConverterUtil.canNarrowDecimal(field, logicalType)) {
+        if (narrowableDecimalColumns == null) {
+          narrowableDecimalColumns = new boolean[fields.size()];
         }
-        batchDependentFixedColumns[i] = true;
+        narrowableDecimalColumns[i] = true;
       }
     }
   }
@@ -123,13 +122,13 @@ public final class SchemaState {
     }
     ArrowVectorConverter[] cache = converterCache;
     // Rebinding may change which converter applies without changing the Arrow schema.
-    if (batchDependentFixedColumns != null
-        && batchDependentFixedColumns[index]
+    if (narrowableDecimalColumns != null
+        && narrowableDecimalColumns[index]
         && !root.column(index).decimalsFitInLong()) {
-      if (wideFixedConverterCache == null) {
-        wideFixedConverterCache = new ArrowVectorConverter[converterCache.length];
+      if (wideDecimalConverterCache == null) {
+        wideDecimalConverterCache = new ArrowVectorConverter[converterCache.length];
       }
-      cache = wideFixedConverterCache;
+      cache = wideDecimalConverterCache;
     }
     ArrowVectorConverter converter = cache[index];
     if (converter != null) {
@@ -149,8 +148,8 @@ public final class SchemaState {
     if (converterCache != null) {
       Arrays.fill(converterCache, null);
     }
-    if (wideFixedConverterCache != null) {
-      Arrays.fill(wideFixedConverterCache, null);
+    if (wideDecimalConverterCache != null) {
+      Arrays.fill(wideDecimalConverterCache, null);
     }
   }
 
@@ -160,15 +159,15 @@ public final class SchemaState {
         && index >= 0
         && index < converterCache.length
         && (converterCache[index] != null
-            || (wideFixedConverterCache != null && wideFixedConverterCache[index] != null));
+            || (wideDecimalConverterCache != null && wideDecimalConverterCache[index] != null));
   }
 
   public void reset() {
     clearConverterCache();
     cachedRoot = null;
     converterCache = null;
-    batchDependentFixedColumns = null;
-    wideFixedConverterCache = null;
+    narrowableDecimalColumns = null;
+    wideDecimalConverterCache = null;
     columnNames = null;
     columnTypes = null;
     columnScales = null;

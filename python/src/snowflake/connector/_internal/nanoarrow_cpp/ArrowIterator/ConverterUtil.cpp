@@ -26,6 +26,19 @@
 
 namespace sf {
 
+static bool isSimpleDayTimePrecision(ArrowStringView precision) {
+  constexpr unsigned int firstCompoundPrecision = 147;
+  if (precision.size_bytes == 0) return false;
+  unsigned int value = 0;
+  for (int64_t i = 0; i < precision.size_bytes; ++i) {
+    const char digit = precision.data[i];
+    if (digit < '0' || digit > '9') return false;
+    value = value * 10 + (digit - '0');
+    if (value >= firstCompoundPrecision) return false;
+  }
+  return true;
+}
+
 std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema,
                                                              ArrowArrayView* array,
                                                              PyObject* context, bool useNumpy,
@@ -414,10 +427,22 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
         case NANOARROW_TYPE_INT64:
           converter = std::make_shared<sf::IntervalDayTimeConverterInt>(array, context, useNumpy);
           break;
-        case NANOARROW_TYPE_DECIMAL128:
-          converter =
-              std::make_shared<sf::IntervalDayTimeConverterDecimal>(array, context, useNumpy);
+        case NANOARROW_TYPE_DECIMAL128: {
+          ArrowStringView precision = ArrowCharView(nullptr);
+          returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("precision"), &precision);
+          SF_CHECK_ARROW_RC_AND_RETURN(
+              returnCode, nullptr,
+              "[Snowflake Exception] error getting 'precision' from Arrow metadata, error code: %d",
+              returnCode);
+          // Simple intervals used the integer callbacks whenever the nanoseconds fit.
+          if (isSimpleDayTimePrecision(precision) && decimal128FitsInt64(array)) {
+            converter = std::make_shared<sf::IntervalDayTimeConverterInt>(array, context, useNumpy);
+          } else {
+            converter =
+                std::make_shared<sf::IntervalDayTimeConverterDecimal>(array, context, useNumpy);
+          }
           break;
+        }
         default: {
           std::string errorInfo = Logger::formatString(
               "[Snowflake Exception] unknown arrow internal data type(%d) "

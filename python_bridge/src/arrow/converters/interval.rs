@@ -10,6 +10,7 @@ use super::Column;
 use super::decode::PyMaterializer;
 use super::numpy::NumpyProvider;
 use crate::arrow::converters::util::{IntColumn, py_none};
+use crate::arrow::fixed_i64::decimal128_fits_i64;
 use crate::arrow::plan::SnowflakeFieldType;
 
 // YEAR-MONTH is a signed interval str and DAY-TIME is datetime.timedelta
@@ -175,14 +176,18 @@ pub(super) fn year_month_from_column(
 pub(super) fn day_time_from_column(
     array: &ArrayRef,
     field_type: &SnowflakeFieldType,
+    precision: Option<u32>,
     numpy: Arc<NumpyProvider>,
     use_numpy: bool,
 ) -> PyResult<Column> {
     let values = IntColumn::from_fixed(array, field_type)?;
-    // Numpy DAY-TIME uses integer widths as timedelta64[ns] and Decimal128 as
-    // timedelta64[ms] because the full nanosecond range does not fit in int64.
     if use_numpy {
-        if matches!(values, IntColumn::Decimal128(_)) {
+        const FIRST_COMPOUND_PRECISION: u32 = 147;
+        // Only simple intervals used Int64 on the wire whenever their nanoseconds fit.
+        if let IntColumn::Decimal128(array) = &values
+            && !(precision.is_some_and(|p| p < FIRST_COMPOUND_PRECISION)
+                && decimal128_fits_i64(array))
+        {
             return Ok(Column::IntervalDayTimeNumpyMs(IntervalNumpyColumn {
                 values,
                 materializer: IntervalDayTimeNumpyMsMaterializer { numpy },
@@ -215,6 +220,12 @@ mod tests {
 
     fn year_month(scale: u32) -> SnowflakeFieldType {
         SnowflakeFieldType::IntervalYearMonth { scale }
+    }
+
+    fn day_time(precision: u32) -> SnowflakeFieldType {
+        SnowflakeFieldType::IntervalDayTime {
+            precision: Some(precision),
+        }
     }
 
     #[test]
@@ -316,9 +327,7 @@ mod tests {
             Some(1_500_000),
             Some(86_400_000_000_000),
         ]));
-        let column = ctx
-            .converter_from_column(&array, &SnowflakeFieldType::IntervalDayTime)
-            .unwrap();
+        let column = ctx.converter_from_column(&array, &day_time(146)).unwrap();
 
         Python::attach(|py| {
             assert_py_timedelta(&column.to_py(py, 0).unwrap(), 0, 1, 0);
@@ -340,7 +349,7 @@ mod tests {
             Some(1_234_567_890),
         ]));
         let column = context
-            .converter_from_column(&array, &SnowflakeFieldType::IntervalDayTime)
+            .converter_from_column(&array, &day_time(146))
             .unwrap();
 
         Python::attach(|py| {
@@ -352,16 +361,61 @@ mod tests {
     }
 
     #[test]
-    fn day_time_decimal128_converts_to_numpy_timedelta64_ms_with_floor() {
+    fn simple_day_time_decimal128_matches_int64_rows() {
+        Python::initialize();
+        let nanos = [Some(i64::MAX), None, Some(-1), Some(1_234_567)];
+        let integer: ArrayRef = Arc::new(Int64Array::from(nanos.to_vec()));
+        let decimal: ArrayRef = Arc::new(
+            Decimal128Array::from_iter(nanos.into_iter().map(|n| n.map(i128::from)))
+                .with_precision_and_scale(38, 0)
+                .unwrap(),
+        );
+        let field_type = day_time(146);
+
+        for use_numpy in [false, true] {
+            let schema = Schema::empty();
+            let context = if use_numpy {
+                ConversionContext::with_numpy(&schema)
+            } else {
+                ConversionContext::new(&schema)
+            }
+            .unwrap();
+            let expected = context
+                .converter_from_column(&integer, &field_type)
+                .unwrap();
+            let actual = context
+                .converter_from_column(&decimal, &field_type)
+                .unwrap();
+
+            Python::attach(|py| {
+                for (row, nanos) in nanos.into_iter().enumerate() {
+                    let expected = expected.to_py(py, row).unwrap();
+                    let actual = actual.to_py(py, row).unwrap();
+                    assert!(actual.get_type().is(expected.get_type()));
+                    assert!(actual.eq(&expected).unwrap());
+                    if use_numpy && let Some(nanos) = nanos {
+                        assert_np_timedelta64(&actual, nanos, "ns");
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn compound_day_time_decimal128_converts_to_numpy_timedelta64_ms_with_floor() {
         Python::initialize();
         let context = ConversionContext::with_numpy(&Schema::empty()).unwrap();
-        let array: ArrayRef = Arc::new(Decimal128Array::from(vec![
-            Some(1_000_000_000),
-            Some(1_234_999_000),
-            Some(-1_234_999_000),
-        ]));
+        let array: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![
+                Some(1_000_000_000),
+                Some(1_234_999_000),
+                Some(-1_234_999_000),
+            ])
+            .with_precision_and_scale(38, 0)
+            .unwrap(),
+        );
         let column = context
-            .converter_from_column(&array, &SnowflakeFieldType::IntervalDayTime)
+            .converter_from_column(&array, &day_time(153))
             .unwrap();
 
         Python::attach(|py| {
@@ -372,13 +426,35 @@ mod tests {
     }
 
     #[test]
+    fn simple_day_time_decimal128_with_wide_value_uses_ms_for_the_batch() {
+        Python::initialize();
+        let context = ConversionContext::with_numpy(&Schema::empty()).unwrap();
+        let array: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![
+                Some(-1_234_567),
+                None,
+                Some(i128::from(i64::MAX) + 1_000),
+            ])
+            .with_precision_and_scale(38, 0)
+            .unwrap(),
+        );
+        let column = context
+            .converter_from_column(&array, &day_time(146))
+            .unwrap();
+
+        Python::attach(|py| {
+            assert_np_timedelta64(&column.to_py(py, 0).unwrap(), -2, "ms");
+            assert_py_none(&column.to_py(py, 1).unwrap());
+            assert_np_timedelta64(&column.to_py(py, 2).unwrap(), 9_223_372_036_854, "ms");
+        });
+    }
+
+    #[test]
     fn day_time_floors_nanoseconds_toward_negative_infinity() {
         Python::initialize();
         let ctx = ConversionContext::new(&Schema::empty()).unwrap();
         let array: ArrayRef = Arc::new(Int64Array::from(vec![Some(999), Some(-1)]));
-        let column = ctx
-            .converter_from_column(&array, &SnowflakeFieldType::IntervalDayTime)
-            .unwrap();
+        let column = ctx.converter_from_column(&array, &day_time(146)).unwrap();
 
         Python::attach(|py| {
             assert_py_timedelta(&column.to_py(py, 0).unwrap(), 0, 0, 0);
@@ -392,9 +468,7 @@ mod tests {
         let ctx = ConversionContext::new(&Schema::empty()).unwrap();
         let nanos = i64::MAX as i128 + 1_000;
         let array: ArrayRef = Arc::new(Decimal128Array::from(vec![Some(nanos)]));
-        let column = ctx
-            .converter_from_column(&array, &SnowflakeFieldType::IntervalDayTime)
-            .unwrap();
+        let column = ctx.converter_from_column(&array, &day_time(146)).unwrap();
 
         Python::attach(|py| {
             let value = column.to_py(py, 0).unwrap();
@@ -424,9 +498,7 @@ mod tests {
         // it in microseconds overflows i64.
         let nanos = 200_000_000i128 * 86_400 * 1_000_000_000;
         let array: ArrayRef = Arc::new(Decimal128Array::from(vec![Some(nanos)]));
-        let column = ctx
-            .converter_from_column(&array, &SnowflakeFieldType::IntervalDayTime)
-            .unwrap();
+        let column = ctx.converter_from_column(&array, &day_time(146)).unwrap();
 
         Python::attach(|py| {
             assert_py_timedelta(&column.to_py(py, 0).unwrap(), 200_000_000, 0, 0);
@@ -439,9 +511,7 @@ mod tests {
         let ctx = ConversionContext::new(&Schema::empty()).unwrap();
         let nanos = 1_000_000_000i128 * 86_400 * 1_000_000_000;
         let array: ArrayRef = Arc::new(Decimal128Array::from(vec![Some(nanos)]));
-        let column = ctx
-            .converter_from_column(&array, &SnowflakeFieldType::IntervalDayTime)
-            .unwrap();
+        let column = ctx.converter_from_column(&array, &day_time(146)).unwrap();
 
         Python::attach(|py| {
             let err = column.to_py(py, 0).unwrap_err();
@@ -459,7 +529,7 @@ mod tests {
         let nanos = (i64::MAX as i128 + 1) * 1_000_000;
         let array: ArrayRef = Arc::new(Decimal128Array::from(vec![Some(nanos)]));
         let column = context
-            .converter_from_column(&array, &SnowflakeFieldType::IntervalDayTime)
+            .converter_from_column(&array, &day_time(146))
             .unwrap();
 
         Python::attach(|py| {
@@ -477,7 +547,7 @@ mod tests {
         let ctx = ConversionContext::new(&Schema::empty()).unwrap();
         let array: ArrayRef = Arc::new(Date32Array::from(vec![Some(0)]));
 
-        for field_type in [year_month(0), SnowflakeFieldType::IntervalDayTime] {
+        for field_type in [year_month(0), day_time(146)] {
             let err = match ctx.converter_from_column(&array, &field_type) {
                 Ok(_) => panic!("expected physical mismatch for {field_type:?}"),
                 Err(err) => err,

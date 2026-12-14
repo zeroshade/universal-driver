@@ -5,7 +5,6 @@
 
 namespace sf {
 
-// JSON FIXED used the integer converter unless any non-null mantissa overflowed int64.
 inline bool decimal128FitsInt64(ArrowArrayView* array) {
   ArrowDecimal value;
   ArrowDecimalInit(&value, 128, 0, 0);
@@ -18,7 +17,7 @@ inline bool decimal128FitsInt64(ArrowArrayView* array) {
   return true;
 }
 
-// Read the mantissa without allocating a second buffer for a Decimal128 column known to fit.
+// Read the low word on demand so Decimal128 need not be copied into an int64 buffer.
 inline int64_t getFixedInt64(ArrowArrayView* array, int64_t row) {
   if (array->storage_type != NANOARROW_TYPE_DECIMAL128) {
     return ArrowArrayViewGetIntUnsafe(array, row);

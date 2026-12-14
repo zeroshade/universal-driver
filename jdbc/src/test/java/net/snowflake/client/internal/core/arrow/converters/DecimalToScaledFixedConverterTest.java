@@ -89,12 +89,17 @@ public class DecimalToScaledFixedConverterTest extends BaseConverterTest {
   }
 
   @Test
-  public void shouldPreserveDurationConversionForLongSizedDecimalInterval() {
+  public void shouldPreserveDecimalConversionForLongSizedCompoundIntervals() {
     Map<String, String> meta = fixedFieldMeta();
     meta.put("logicalType", "INTERVAL_DAY_TIME");
+    meta.put("precision", "153");
+    meta.put("scale", "9");
     try (Column vector = ColumnBuilder.decimal("col_interval", PRECISION, SCALE, meta)) {
-      ColumnBuilder.set(vector, 0, BigDecimal.valueOf(NANOS_PER_SECOND));
+      BigDecimal nanos = BigDecimal.valueOf(NANOS_PER_SECOND);
+      ColumnBuilder.set(vector, 0, nanos);
       ArrowVectorConverter converter = ArrowVectorConverterUtil.initConverter(vector, this, 0);
+      assertEquals(nanos, converter.toObject(0));
+      assertEquals(nanos.toPlainString(), converter.toString(0));
       assertEquals(Duration.ofSeconds(1), converter.toDuration(0));
     }
   }

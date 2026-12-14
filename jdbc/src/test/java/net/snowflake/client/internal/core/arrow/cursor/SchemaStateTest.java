@@ -16,6 +16,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.sql.Types;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -26,6 +27,8 @@ import net.snowflake.client.internal.core.arrow.vector.Column;
 import net.snowflake.client.internal.core.arrow.vector.ColumnBatch;
 import net.snowflake.client.internal.core.arrow.vector.ColumnBuilder;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 public class SchemaStateTest {
 
@@ -145,12 +148,15 @@ public class SchemaStateTest {
     }
   }
 
-  @Test
-  void shouldSelectFixedConversionForEachBindingOfSameRoot() {
+  @ParameterizedTest
+  @CsvSource({"FIXED, 38, 0", "INTERVAL_DAY_TIME, 9, 9"})
+  void shouldSelectDecimalConversionForEachBindingOfSameRoot(
+      String logicalType, String precision, String scale) {
     Map<String, String> meta = new HashMap<>();
-    meta.put("logicalType", "FIXED");
-    meta.put("precision", "38");
-    meta.put("scale", "0");
+    meta.put("logicalType", logicalType);
+    meta.put("precision", precision);
+    meta.put("scale", scale);
+    Object narrowValue = logicalType.equals("FIXED") ? 1L : Duration.ofNanos(1);
     try (ColumnBatch root = ColumnBatch.of(ColumnBuilder.decimal("c", 38, 0, meta))) {
       SchemaState schema = new SchemaState(root);
       ByteBuffer[] slots = root.newSlots();
@@ -164,21 +170,22 @@ public class SchemaStateTest {
               .putLong(3 * Long.BYTES, 1L);
 
       root.bind(slots, 2);
-      assertEquals(1L, schema.getConverter(1, root).toObject(0));
+      assertEquals(narrowValue, schema.getConverter(1, root).toObject(0));
       assertNull(schema.getConverter(1, root).toObject(1));
 
       root.clear();
       slots[0] = null;
       root.bind(slots, 2);
-      assertEquals(BigDecimal.ONE, schema.getConverter(1, root).toObject(0));
-      assertEquals(
-          new BigDecimal(BigInteger.ONE.shiftLeft(Long.SIZE)),
-          schema.getConverter(1, root).toObject(1));
+      ArrowVectorConverter wide = schema.getConverter(1, root);
+      BigDecimal beyondLong = new BigDecimal(BigInteger.ONE.shiftLeft(Long.SIZE));
+      assertEquals(BigDecimal.ONE, wide.toObject(0));
+      assertEquals(beyondLong, wide.toObject(1));
+      assertEquals(beyondLong.toPlainString(), wide.toString(1));
 
       root.clear();
       slots[0] = firstRowOnly;
       root.bind(slots, 2);
-      assertEquals(1L, schema.getConverter(1, root).toObject(0));
+      assertEquals(narrowValue, schema.getConverter(1, root).toObject(0));
       assertNull(schema.getConverter(1, root).toObject(1));
     }
   }

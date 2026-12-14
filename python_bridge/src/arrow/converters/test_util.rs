@@ -127,6 +127,11 @@ pub(crate) fn assert_np_timedelta64(value: &Bound<'_, PyAny>, count: i64, unit: 
         value.get_type().name().unwrap()
     );
     let expected = timedelta64.call1((count, unit)).unwrap();
+    let dtype = value.getattr("dtype").unwrap();
+    assert!(
+        dtype.eq(expected.getattr("dtype").unwrap()).unwrap(),
+        "expected timedelta64[{unit}], got {dtype}"
+    );
     assert!(
         value.eq(&expected).unwrap(),
         "expected timedelta64[{unit}] of {count}, got {value}"

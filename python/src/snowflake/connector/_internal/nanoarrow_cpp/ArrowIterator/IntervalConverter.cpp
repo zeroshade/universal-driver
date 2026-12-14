@@ -3,6 +3,7 @@
 #include <memory>
 #include <string>
 
+#include "FixedInt64.hpp"
 #include "Python/Common.hpp"
 #include "Python/Helpers.hpp"
 
@@ -43,7 +44,7 @@ PyObject* IntervalDayTimeConverterInt::toPyObject(int64_t rowIndex) const {
   if (ArrowArrayViewIsNull(m_array, rowIndex)) {
     Py_RETURN_NONE;
   }
-  int64_t val = ArrowArrayViewGetIntUnsafe(m_array, rowIndex);
+  int64_t val = getFixedInt64(m_array, rowIndex);
   return PyObject_CallMethod(m_context, m_method, "L", val);
 }
 

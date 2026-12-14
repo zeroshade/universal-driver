@@ -5,18 +5,17 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import net.snowflake.client.api.resultset.SnowflakeType;
+import net.snowflake.client.internal.core.arrow.TestHelper;
 import net.snowflake.client.internal.core.arrow.vector.Column;
 import net.snowflake.client.internal.core.arrow.vector.ColumnBuilder;
 import org.junit.jupiter.api.Test;
 
-/**
- * Unit tests for {@link IntervalDayTimeToDurationConverter}. The underlying Arrow vector is always
- * a signed {@code Int64} holding the total number of nanoseconds in the interval.
- */
+/** Unit tests for long-sized day-time interval conversion. */
 public class IntervalDayTimeToDurationConverterTest extends BaseConverterTest {
   private static final long NANOS_IN_SECOND = 1_000_000_000L;
 
@@ -134,6 +133,30 @@ public class IntervalDayTimeToDurationConverterTest extends BaseConverterTest {
       assertEquals(Duration.ofSeconds(5), converter.toDuration(0));
     } finally {
       vector.close();
+    }
+  }
+
+  @Test
+  void shouldConvertLongSizedSimpleIntervalDecimalsLikeInt64() {
+    Map<String, String> meta = intervalFieldMeta();
+    meta.put("precision", "9");
+    meta.put("scale", "9");
+    try (Column ints = ColumnBuilder.of("c", Column.PhysicalKind.INT64, meta);
+        Column decimals = ColumnBuilder.decimal("c", 38, 0, meta)) {
+      long nanos = -1_125_000_000L;
+      ColumnBuilder.set(ints, 0, nanos);
+      ColumnBuilder.set(decimals, 0, BigDecimal.valueOf(nanos));
+      ColumnBuilder.setNull(ints, 1);
+      ColumnBuilder.setNull(decimals, 1);
+
+      ArrowVectorConverter expected = ArrowVectorConverterUtil.initConverter(ints, this, 0);
+      ArrowVectorConverter actual = ArrowVectorConverterUtil.initConverter(decimals, this, 0);
+      for (int i = 0; i < 2; i++) {
+        assertEquals(expected.toObject(i), actual.toObject(i));
+        assertEquals(expected.toString(i), actual.toString(i));
+        assertEquals(expected.toDuration(i), actual.toDuration(i));
+      }
+      TestHelper.assertSFException(invalidConversionErrorCode, () -> actual.toLong(0));
     }
   }
 

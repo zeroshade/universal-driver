@@ -301,18 +301,16 @@ fn convert_batch_time_rejects_value_that_does_not_fit_time32() {
     assert!(err.to_string().contains("does not fit in time32"));
 }
 
-fn interval_field(name: &str, data_type: DataType) -> Field {
-    Field::new(name, data_type, true).with_metadata(metadata(&[
-        ("logicalType", "INTERVAL_DAY_TIME"),
-        ("scale", "9"),
-    ]))
-}
-
-fn interval_batch(column: impl Array + 'static) -> RecordBatch {
+fn interval_batch(column: impl Array + 'static, precision: &str) -> RecordBatch {
     let column: ArrayRef = Arc::new(column);
+    let field = Field::new("iv", column.data_type().clone(), true).with_metadata(metadata(&[
+        ("logicalType", "INTERVAL_DAY_TIME"),
+        ("precision", precision),
+        ("scale", "9"),
+    ]));
     RecordBatch::try_new(
         Arc::new(Schema::new_with_metadata(
-            vec![interval_field("iv", column.data_type().clone())],
+            vec![field],
             metadata(&[("queryId", "q")]),
         )),
         vec![column],
@@ -332,13 +330,12 @@ fn assert_rewritten_interval(batch: &RecordBatch) {
 }
 
 #[test]
-fn convert_batch_interval_day_time_decimal128_to_duration_ns() {
+fn convert_batch_compound_interval_day_time_decimal128_to_duration_ns() {
+    let column = Decimal128Array::from(vec![Some(93_784_500_000_000i128), None, Some(0)])
+        .with_precision_and_scale(38, 0)
+        .unwrap();
     let converted = converter()
-        .convert_batch(interval_batch(Decimal128Array::from(vec![
-            Some(93_784_500_000_000i128),
-            None,
-            Some(0),
-        ])))
+        .convert_batch(interval_batch(column, "153"))
         .unwrap();
     assert_rewritten_interval(&converted);
     let values = converted
@@ -353,22 +350,27 @@ fn convert_batch_interval_day_time_decimal128_to_duration_ns() {
 }
 
 #[test]
-fn convert_batch_interval_day_time_int64_to_duration_ns() {
-    let converted = converter()
-        .convert_batch(interval_batch(Int64Array::from(vec![
-            Some(i64::MAX),
-            Some(i64::MIN),
-            Some(-1),
-        ])))
+fn convert_batch_simple_interval_day_time_decimal128_matches_int64() {
+    let nanos = vec![Some(i64::MAX), None, Some(i64::MIN), Some(-1)];
+    let decimal = Decimal128Array::from_iter(nanos.iter().map(|n| n.map(i128::from)))
+        .with_precision_and_scale(38, 0)
         .unwrap();
-    let values = converted
-        .column(0)
-        .as_any()
-        .downcast_ref::<DurationNanosecondArray>()
-        .unwrap();
+    let integer = interval_batch(Int64Array::from(nanos.clone()), "146");
+    let decimal = interval_batch(decimal, "146");
+    let converter = converter();
+
+    let expected = converter.convert_batch(integer).unwrap();
+    let actual = converter.convert_batch(decimal).unwrap();
+
+    assert_eq!(actual, expected);
+    assert_rewritten_interval(&actual);
     assert_eq!(
-        values,
-        &DurationNanosecondArray::from(vec![Some(i64::MAX), Some(i64::MIN), Some(-1)])
+        actual
+            .column(0)
+            .as_any()
+            .downcast_ref::<DurationNanosecondArray>()
+            .unwrap(),
+        &DurationNanosecondArray::from(nanos)
     );
 }
 
@@ -376,11 +378,11 @@ fn convert_batch_interval_day_time_int64_to_duration_ns() {
 fn convert_batch_interval_day_time_wraps_decimal128_outside_i64() {
     let beyond = i64::MAX as i128 + 1;
     let below = i64::MIN as i128 - 1;
+    let column = Decimal128Array::from(vec![Some(beyond), Some(below)])
+        .with_precision_and_scale(38, 0)
+        .unwrap();
     let converted = converter()
-        .convert_batch(interval_batch(Decimal128Array::from(vec![
-            Some(beyond),
-            Some(below),
-        ])))
+        .convert_batch(interval_batch(column, "146"))
         .unwrap();
     let values = converted
         .column(0)

@@ -74,7 +74,9 @@ pub(crate) enum SnowflakeFieldType {
     IntervalYearMonth {
         scale: u32,
     },
-    IntervalDayTime,
+    IntervalDayTime {
+        precision: Option<u32>,
+    },
     ArrowMap,
 }
 
@@ -103,7 +105,7 @@ impl SnowflakeFieldType {
             Self::IpAddress => "IPADDRESS",
             Self::Vector { .. } => "VECTOR",
             Self::IntervalYearMonth { .. } => "INTERVAL_YEAR_MONTH",
-            Self::IntervalDayTime => "INTERVAL_DAY_TIME",
+            Self::IntervalDayTime { .. } => "INTERVAL_DAY_TIME",
             Self::ArrowMap => "MAP",
         }
     }
@@ -186,7 +188,12 @@ impl SnowflakeFieldType {
                     Err(e) => return Err(e),
                 },
             }),
-            "INTERVAL_DAY_TIME" => Ok(Self::IntervalDayTime),
+            "INTERVAL_DAY_TIME" => Ok(Self::IntervalDayTime {
+                precision: field
+                    .metadata()
+                    .get("precision")
+                    .and_then(|p| p.parse().ok()),
+            }),
             "VECTOR" => {
                 let element_type = match field.data_type() {
                     DataType::FixedSizeList(child_field, _) => match child_field.data_type() {
@@ -560,10 +567,15 @@ mod tests {
         let schema = Schema::new(vec![field_with_metadata(
             "dt",
             DataType::Int64,
-            logical_meta("INTERVAL_DAY_TIME", &[]),
+            logical_meta("INTERVAL_DAY_TIME", &[("precision", "146")]),
         )]);
         let plan = LogicalPlan::from_schema(&schema).unwrap();
-        assert_eq!(plan.field_types, vec![SnowflakeFieldType::IntervalDayTime]);
+        assert_eq!(
+            plan.field_types,
+            vec![SnowflakeFieldType::IntervalDayTime {
+                precision: Some(146),
+            }]
+        );
     }
 
     #[test]

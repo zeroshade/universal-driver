@@ -319,7 +319,8 @@ pub(super) enum FixedStorage {
     I64 {
         builder: arrow::array::PrimitiveBuilder<Int64Type>,
     },
-    /// Precision above 18 digits.
+    /// Wider precision: Decimal128 whatever the values, so every chunk of a
+    /// result has the same type. Wrappers narrow a batch that fits in i64.
     I128 {
         builder: arrow::array::PrimitiveBuilder<Decimal128Type>,
     },
@@ -339,34 +340,17 @@ impl VectorValuesBuilder {
     }
 }
 
-/// i64 fast-path storage for INTERVAL DAY TO SECOND columns. Falls back to Decimal128
-/// when a nanosecond value exceeds i64 range (>106,751 days).
+/// Storage for INTERVAL DAY TO SECOND columns, in nanoseconds, chosen from the
+/// column's metadata.
 pub(super) enum IntervalDaySecondStorage {
-    /// All values so far fit in i64 nanoseconds.
+    /// DAY(3..5) TO SECOND, whose range fits in i64.
     I64 {
         builder: arrow::array::PrimitiveBuilder<Int64Type>,
     },
-    /// Wider precision: Decimal128 whatever the values, so every chunk of a
-    /// result has the same type. Wrappers narrow a batch that fits in i64.
+    /// Every other interval: i64 nanoseconds end near 106,751 days.
     I128 {
         builder: arrow::array::PrimitiveBuilder<Decimal128Type>,
     },
-}
-
-pub(super) fn convert_i64_to_decimal128(
-    builder: &mut arrow::array::PrimitiveBuilder<Int64Type>,
-) -> arrow::array::PrimitiveBuilder<Decimal128Type> {
-    let arr = builder.finish();
-    let mut decimal_builder =
-        arrow::array::PrimitiveBuilder::<Decimal128Type>::with_capacity(builder.capacity());
-    for i in 0..arr.len() {
-        if arr.is_null(i) {
-            decimal_builder.append_null();
-        } else {
-            decimal_builder.append_value(arr.value(i) as i128);
-        }
-    }
-    decimal_builder
 }
 
 pub(super) enum ColumnBuilder {
@@ -574,34 +558,20 @@ impl ColumnBuilder {
                 builder: arrow::array::PrimitiveBuilder::with_capacity(capacity),
             },
             RowType::IntervalDaySecond { precision, .. } => {
-                // Snowflake uses different physical representations:
-                // 1. Compound intervals (DAY TO SECOND family, precision >= 147):
-                //    - Default DAY TO SECOND (precision=153): Decimal128 -> ms in numpy
-                //    - Reduced DAY(3) TO SECOND (precision=147): Int64 -> ns in numpy
-                // 2. Simple intervals (DAY, HOUR, etc., precision < 100):
-                //    - Use value-based promotion (Int64 → Decimal128 on overflow)
-
-                if *precision >= 147 {
-                    // Compound interval: precision-based choice
-                    if *precision >= 150 {
-                        // High precision (default): Decimal128 for ms resolution
-                        ColumnBuilder::IntervalDaySecond {
-                            storage: IntervalDaySecondStorage::I128 {
-                                builder: arrow::array::PrimitiveBuilder::with_capacity(capacity),
-                            },
-                        }
-                    } else {
-                        // Low precision (reduced): Int64 for ns resolution
-                        ColumnBuilder::IntervalDaySecond {
-                            storage: IntervalDaySecondStorage::I64 {
-                                builder: arrow::array::PrimitiveBuilder::with_capacity(capacity),
-                            },
-                        }
-                    }
-                } else {
-                    // Simple interval: start with Int64, will promote if needed
+                // Chosen from the metadata, never from the values, so every
+                // chunk of a result has the same type. Only DAY(3..5) TO SECOND
+                // (precision 147..149) is bounded within i64 nanoseconds. A
+                // simple interval (DAY, HOUR, ...; precision below 147) can
+                // hold nine leading digits, and wrappers narrow a batch that fits.
+                if (147..150).contains(precision) {
                     ColumnBuilder::IntervalDaySecond {
                         storage: IntervalDaySecondStorage::I64 {
+                            builder: arrow::array::PrimitiveBuilder::with_capacity(capacity),
+                        },
+                    }
+                } else {
+                    ColumnBuilder::IntervalDaySecond {
+                        storage: IntervalDaySecondStorage::I128 {
                             builder: arrow::array::PrimitiveBuilder::with_capacity(capacity),
                         },
                     }
@@ -827,25 +797,16 @@ impl ColumnBuilder {
                 builder.append_value(months);
             }
             ColumnBuilder::IntervalDaySecond { storage } => match storage {
-                // Compound intervals with high precision always use Decimal128
                 IntervalDaySecondStorage::I128 { builder } => {
                     let nanoseconds = parse_int_bytes::<i128>(cell)?;
                     builder.append_value(nanoseconds);
                 }
-                // Low-precision compound intervals and simple intervals use Int64,
-                // with promotion to Decimal128 if value exceeds i64 range
                 IntervalDaySecondStorage::I64 { builder } => {
-                    let nanoseconds_i128 = parse_int_bytes::<i128>(cell)?;
-                    if let Ok(nanoseconds_i64) = i64::try_from(nanoseconds_i128) {
-                        builder.append_value(nanoseconds_i64);
-                    } else {
-                        // Value exceeds i64, promote to Decimal128
-                        let mut decimal_builder = convert_i64_to_decimal128(builder);
-                        decimal_builder.append_value(nanoseconds_i128);
-                        *storage = IntervalDaySecondStorage::I128 {
-                            builder: decimal_builder,
-                        };
-                    }
+                    // DAY(5) TO SECOND reaches 19 digits, one more than the
+                    // i64 parser accepts unchecked.
+                    let nanoseconds = i64::try_from(parse_int_bytes::<i128>(cell)?)
+                        .map_err(|_| out_of_range("interval"))?;
+                    builder.append_value(nanoseconds);
                 }
             },
         }
@@ -2118,6 +2079,42 @@ mod tests {
                     &expected,
                     "precision {precision}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn day_time_interval_type_follows_the_metadata() {
+        // 120000 days in nanoseconds, beyond i64.
+        const LARGE: &str = "10368000000000000000";
+        for (precision, expected) in [
+            (9, DataType::Decimal128(38, 0)),
+            (147, DataType::Int64),
+            (149, DataType::Int64),
+            (153, DataType::Decimal128(38, 0)),
+        ] {
+            let parser = JsonChunkParser {
+                row_types: vec![RowType::interval_day_second("i", true, precision, 9)],
+            };
+            for data in [br#"["86400000000000"]"#.as_slice(), b""] {
+                let batches = parser.parse_chunk(data.to_vec(), None).unwrap();
+                assert_eq!(
+                    batches[0].schema().field(0).data_type(),
+                    &expected,
+                    "precision {precision}"
+                );
+            }
+            let large = parser.parse_chunk(format!(r#"["{LARGE}"]"#).into_bytes(), None);
+            if expected == DataType::Int64 {
+                assert_eq!(
+                    large.unwrap_err().to_string(),
+                    "Invalid argument error: interval out of range"
+                );
+                // 99999 days: the 19-digit top of DAY(5) TO SECOND.
+                let widest = br#"["8639913600000000000"]"#.to_vec();
+                assert_eq!(parser.parse_chunk(widest, None).unwrap()[0].num_rows(), 1);
+            } else {
+                assert_eq!(large.unwrap()[0].schema().field(0).data_type(), &expected);
             }
         }
     }

@@ -566,11 +566,8 @@ void ArrowTableConverter::convertIntervalDayTimeColumn_nanoarrow(
     if (ArrowArrayViewIsNull(columnArray, rowIdx)) {
       returnCode = ArrowArrayAppendNull(newArray, 1);
     } else {
-      ArrowDecimal arrowDecimal;
-      ArrowDecimalInit(&arrowDecimal, 128, 38, 0);
-      ArrowArrayViewGetDecimalUnsafe(columnArray, rowIdx, &arrowDecimal);
-      returnCode =
-          ArrowArrayAppendInt(newArray, ArrowDecimalGetIntUnsafe(&arrowDecimal));
+      // Duration[ns] keeps the low 64 bits of wide intervals, as before.
+      returnCode = ArrowArrayAppendInt(newArray, getFixedInt64(columnArray, rowIdx));
     }
     SF_CHECK_ARROW_RC(returnCode,
                       "[Snowflake Exception] error appending interval value, "

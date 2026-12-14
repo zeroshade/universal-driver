@@ -10,6 +10,8 @@ import net.snowflake.client.internal.core.arrow.vector.Column.PhysicalKind;
 import net.snowflake.client.internal.util.SnowflakeColumnTypes;
 
 public final class ArrowVectorConverterUtil {
+  private static final int FIRST_COMPOUND_DAY_TIME_PRECISION = 147;
+
   private ArrowVectorConverterUtil() {}
 
   public static SnowflakeType getSnowflakeTypeFromFieldMetadata(Field field) {
@@ -18,6 +20,22 @@ public final class ArrowVectorConverterUtil {
       return SnowflakeColumnTypes.fromStringOrNull(customMeta.get("logicalType"));
     }
     return null;
+  }
+
+  /** Whether a Decimal128 field's legacy converter depends on the batch's value width. */
+  public static boolean canNarrowDecimal(Field field, SnowflakeType logicalType) {
+    if (field.getPhysicalKind() != PhysicalKind.DECIMAL128) {
+      return false;
+    }
+    if (logicalType == SnowflakeType.FIXED) {
+      return true;
+    }
+    if (logicalType == SnowflakeType.INTERVAL_DAY_TIME) {
+      // The metadata precision distinguishes simple intervals from intentionally wide compounds.
+      String precision = field.getMetadata().get("precision");
+      return precision != null && Integer.parseInt(precision) < FIRST_COMPOUND_DAY_TIME_PRECISION;
+    }
+    return false;
   }
 
   /** Read the {@code scale} from an Arrow field's metadata, defaulting to 0 when absent. */
@@ -39,12 +57,12 @@ public final class ArrowVectorConverterUtil {
           ErrorCode.INTERNAL_ERROR,
           "JDBC driver internal error: Unexpected Arrow Field for FLOAT32.");
     }
-    SnowflakeType st = getSnowflakeTypeFromFieldMetadata(vector.getField());
+    Field field = vector.getField();
+    SnowflakeType st = getSnowflakeTypeFromFieldMetadata(field);
 
-    // JSON NUMBER uses the declared precision for its storage width. Keep the JDBC conversions
-    // that applied when the same batch was stored as Int64.
+    // JSON results may use Decimal128 where the same batch was previously stored as Int64.
     if (type == PhysicalKind.DECIMAL128
-        && (st != SnowflakeType.FIXED || !vector.decimalsFitInLong())) {
+        && (!canNarrowDecimal(field, st) || !vector.decimalsFitInLong())) {
       return new DecimalToScaledFixedConverter(vector, idx, context);
     }
 
@@ -106,7 +124,6 @@ public final class ArrowVectorConverterUtil {
           return new IntervalYearMonthToPeriodConverter(vector, idx, context);
 
         case INTERVAL_DAY_TIME:
-          // The interval is a signed total-nanoseconds Int64.
           return new IntervalDayTimeToDurationConverter(vector, idx, context);
 
         case REAL:
