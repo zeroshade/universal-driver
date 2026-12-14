@@ -9,6 +9,9 @@ import net.snowflake.client.internal.core.arrow.vector.Column;
 import net.snowflake.client.internal.util.SnowflakeUtil;
 
 public class BigIntToScaledFixedConverter extends BigIntToFixedConverter {
+  private static final long MAX_EXACT_FLOAT_INTEGER = 1L << 24;
+  private static final long MAX_EXACT_DOUBLE_INTEGER = 1L << 53;
+
   public BigIntToScaledFixedConverter(
       Column fieldVector, int columnIndex, DataConversionContext context, int scale) {
     super(fieldVector, columnIndex, context);
@@ -23,7 +26,14 @@ public class BigIntToScaledFixedConverter extends BigIntToFixedConverter {
 
   @Override
   public float toFloat(int index) {
-    return (float) toDouble(index);
+    if (isNull(index)) {
+      return 0;
+    }
+    long value = getLong(index);
+    if (hasExactFloatingPointOperands(value, MAX_EXACT_FLOAT_INTEGER)) {
+      return (float) value / ArrowResultUtil.powerOfTen(sfScale);
+    }
+    return BigDecimal.valueOf(value, sfScale).floatValue();
   }
 
   @Override
@@ -31,12 +41,19 @@ public class BigIntToScaledFixedConverter extends BigIntToFixedConverter {
     if (isNull(index)) {
       return 0;
     }
-    if (sfScale > 9) {
-      return toBigDecimal(index).doubleValue();
+    long value = getLong(index);
+    if (hasExactFloatingPointOperands(value, MAX_EXACT_DOUBLE_INTEGER)) {
+      return (double) value / ArrowResultUtil.powerOfTen(sfScale);
     }
-    double res = getLong(index);
-    res = res / ArrowResultUtil.powerOfTen(sfScale);
-    return res;
+    return BigDecimal.valueOf(value, sfScale).doubleValue();
+  }
+
+  private boolean hasExactFloatingPointOperands(long value, long maxExactInteger) {
+    // Exact operands let the division round only once, directly to the target type.
+    return sfScale >= 0
+        && sfScale <= ArrowResultUtil.MAX_SCALE_POWERS_OF_10
+        && value >= -maxExactInteger
+        && value <= maxExactInteger;
   }
 
   @Override
@@ -104,14 +121,5 @@ public class BigIntToScaledFixedConverter extends BigIntToFixedConverter {
         logicalTypeStr,
         SnowflakeUtil.BOOLEAN_STR,
         val.toPlainString());
-  }
-
-  @Override
-  public byte[] toBytes(int index) {
-    if (isNull(index)) {
-      return null;
-    }
-    byteBuf.putLong(0, getLong(index));
-    return byteBuf.array();
   }
 }

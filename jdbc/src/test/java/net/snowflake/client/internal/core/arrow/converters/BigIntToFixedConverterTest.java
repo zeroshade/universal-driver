@@ -1,5 +1,6 @@
 package net.snowflake.client.internal.core.arrow.converters;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -20,6 +21,8 @@ import net.snowflake.client.internal.core.arrow.TestHelper;
 import net.snowflake.client.internal.core.arrow.vector.Column;
 import net.snowflake.client.internal.core.arrow.vector.ColumnBuilder;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class BigIntToFixedConverterTest extends BaseConverterTest {
   /** Random seed */
@@ -126,6 +129,22 @@ public class BigIntToFixedConverterTest extends BaseConverterTest {
     }
 
     ColumnBuilder.clear(vector);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, 3})
+  void shouldKeepBytesFromAnEarlierRowUnchanged(int scale) {
+    try (Column vector = ColumnBuilder.of("col", Column.PhysicalKind.INT64, fixedMeta(18, scale))) {
+      ColumnBuilder.set(vector, 0, 0x0102_0304_0506_0708L);
+      ColumnBuilder.set(vector, 1, -2L);
+      ArrowVectorConverter converter = ArrowVectorConverterUtil.initConverter(vector, this, 0);
+
+      byte[] first = converter.toBytes(0);
+      byte[] second = converter.toBytes(1);
+
+      assertArrayEquals(new byte[] {1, 2, 3, 4, 5, 6, 7, 8}, first);
+      assertArrayEquals(new byte[] {-1, -1, -1, -1, -1, -1, -1, -2}, second);
+    }
   }
 
   @Test

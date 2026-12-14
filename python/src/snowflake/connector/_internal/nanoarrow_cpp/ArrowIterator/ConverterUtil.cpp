@@ -421,7 +421,7 @@ std::shared_ptr<sf::IColumnConverter> getConverterFromSchema(ArrowSchema* schema
           converter = std::make_shared<sf::IntervalDayTimeConverterInt>(array, context, useNumpy);
           break;
         case NANOARROW_TYPE_DECIMAL128: {
-          if (level == ColumnLevel::TopLevel) {
+          if (level == ColumnLevel::TopLevel && schemaView.decimal_scale == 0) {
             ArrowStringView precision = ArrowCharView(nullptr);
             returnCode = ArrowMetadataGetValue(metadata, ArrowCharView("precision"), &precision);
             SF_CHECK_ARROW_RC_AND_RETURN(

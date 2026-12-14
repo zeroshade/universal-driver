@@ -27,26 +27,35 @@ public final class ArrowVectorConverterUtil {
     if (field.getPhysicalKind() != PhysicalKind.DECIMAL128) {
       return false;
     }
+    int physicalScale = field.getScale();
     if (logicalType == SnowflakeType.FIXED) {
-      // The Int64 converters interpret the unscaled value using the metadata scale.
+      // The Int64 converters read the scale from metadata and require it to be nonnegative.
       String scale = field.getMetadata().get("scale");
-      if (scale == null) {
+      if (physicalScale < 0 || scale == null) {
         return false;
       }
       try {
-        return Integer.parseInt(scale) == field.getScale();
+        return Integer.parseInt(scale) == physicalScale;
       } catch (NumberFormatException e) {
         return false;
       }
     }
     if (logicalType == SnowflakeType.INTERVAL_DAY_TIME) {
       // The Int64 converter treats the coefficient as whole nanoseconds.
-      if (field.getScale() != 0) {
+      if (physicalScale != 0) {
         return false;
       }
       // The metadata precision distinguishes simple intervals from intentionally wide compounds.
       String precision = field.getMetadata().get("precision");
-      return precision != null && Integer.parseInt(precision) < FIRST_COMPOUND_DAY_TIME_PRECISION;
+      if (precision == null) {
+        return false;
+      }
+      try {
+        int logicalPrecision = Integer.parseInt(precision);
+        return logicalPrecision >= 0 && logicalPrecision < FIRST_COMPOUND_DAY_TIME_PRECISION;
+      } catch (NumberFormatException e) {
+        return false;
+      }
     }
     return false;
   }

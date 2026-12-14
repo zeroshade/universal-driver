@@ -39,7 +39,7 @@ pub fn convert_string_rowset_to_arrow_reader(
         }
         for (builder, cell) in builders.iter_mut().zip(row) {
             match cell {
-                None => builder.push_null(),
+                None => builder.push_null().context(ChunkReadSnafu)?,
                 Some(val) => builder.push_value(val).context(ChunkReadSnafu)?,
             }
         }
@@ -83,8 +83,16 @@ impl ParseChunk for JsonChunkParser {
         }
         // A DatabaseFetchChunk request that omits `columns` reaches here with rows
         // and no builders to decode them into.
+        // Neither is a damaged body, so neither is worth a second download.
         if expected_cols == 0 {
-            return Err(malformed("chunk has data but no column metadata"));
+            return Err(ArrowError::InvalidArgumentError(
+                "chunk has data but no column metadata".to_string(),
+            ));
+        }
+        if expected_rows.is_some_and(|rows| rows < 0) {
+            return Err(ArrowError::InvalidArgumentError(
+                "advertised row count is negative".to_string(),
+            ));
         }
 
         // The body length overestimates wide rows badly, and a VECTOR column
@@ -116,16 +124,25 @@ impl ParseChunk for JsonChunkParser {
 /// Like `String::from_utf8_lossy`, but with one U+FFFD per invalid byte as Go's
 /// JSON decoder writes, where the standard library writes one for a whole
 /// truncated sequence.
-fn replace_invalid_utf8(bytes: &[u8]) -> Cow<'_, str> {
+fn replace_invalid_utf8(bytes: &[u8]) -> Result<Cow<'_, str>, ArrowError> {
     if let Ok(valid) = std::str::from_utf8(bytes) {
-        return Cow::Borrowed(valid);
+        return Ok(Cow::Borrowed(valid));
     }
-    let mut replaced = String::with_capacity(bytes.len());
+    // A replacement is three bytes for one, so the row is sized before it is
+    // built: a text column could not hold more than this anyway.
+    let invalid: usize = bytes.utf8_chunks().map(|chunk| chunk.invalid().len()).sum();
+    let size = bytes.len() + 2 * invalid;
+    if size > i32::MAX as usize {
+        return Err(ArrowError::InvalidArgumentError(
+            "row exceeds 2 GiB once invalid UTF-8 is replaced".to_string(),
+        ));
+    }
+    let mut replaced = String::with_capacity(size);
     for chunk in bytes.utf8_chunks() {
         replaced.push_str(chunk.valid());
         replaced.extend(chunk.invalid().iter().map(|_| char::REPLACEMENT_CHARACTER));
     }
-    Cow::Owned(replaced)
+    Ok(Cow::Owned(replaced))
 }
 
 fn malformed(detail: impl std::fmt::Display) -> ArrowError {
@@ -254,7 +271,7 @@ fn parse_json_rows(
                 if depth == 0
                     && let Some(start) = row_start.take()
                 {
-                    let row = replace_invalid_utf8(&data[start..=i]);
+                    let row = replace_invalid_utf8(&data[start..=i])?;
                     if matches!(row, Cow::Owned(_)) {
                         replaced_rows += 1;
                     }
@@ -299,7 +316,7 @@ fn scan_json_row_sonic(line: &str, builders: &mut [ColumnBuilder]) -> Result<(),
             return Err(column_count_error(expected_cols, col_idx + 1));
         }
         if value.is_null() {
-            builders[col_idx].push_null();
+            builders[col_idx].push_null()?;
         } else if let Some(s) = value.as_str() {
             builders[col_idx].push_value(s)?;
         } else if value.is_str() {
@@ -333,7 +350,7 @@ fn scan_json_row_serde(line: &str, builders: &mut [ColumnBuilder]) -> Result<(),
 
     for (col_idx, value) in arr.iter().enumerate() {
         if value.is_null() {
-            builders[col_idx].push_null();
+            builders[col_idx].push_null()?;
         } else if let Some(s) = value.as_str() {
             builders[col_idx].push_value(s)?;
         } else {
@@ -613,7 +630,13 @@ impl ColumnBuilder {
         }
     }
 
-    pub(super) fn push_null(&mut self) {
+    pub(super) fn push_null(&mut self) -> Result<(), ArrowError> {
+        if let ColumnBuilder::Vector {
+            dimension, values, ..
+        } = self
+        {
+            check_vector_room(values, *dimension)?;
+        }
         match self {
             ColumnBuilder::Fixed { storage, .. } => match storage {
                 FixedStorage::I64 { builder } => builder.append_null(),
@@ -682,6 +705,7 @@ impl ColumnBuilder {
                 IntervalDaySecondStorage::I128 { builder } => builder.append_null(),
             },
         }
+        Ok(())
     }
 
     pub(super) fn push_value(&mut self, text: &str) -> Result<(), ArrowError> {
@@ -1122,6 +1146,22 @@ fn push_vector_placeholders(values: &mut VectorValuesBuilder, dimension: usize) 
     }
 }
 
+/// A null VECTOR takes a few bytes on the wire and its whole dimension once
+/// decoded, so a small chunk can ask for more than one array should hold.
+fn check_vector_room(values: &VectorValuesBuilder, dimension: usize) -> Result<(), ArrowError> {
+    let len = match values {
+        VectorValuesBuilder::Int32(builder) => builder.values_slice().len(),
+        VectorValuesBuilder::Float32(builder) => builder.values_slice().len(),
+    };
+    // Both element types are four bytes wide.
+    if (len + dimension).saturating_mul(4) > i32::MAX as usize {
+        return Err(ArrowError::InvalidArgumentError(
+            "VECTOR column exceeds 2 GiB in one chunk".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Parses a VECTOR cell — a JSON array like `[1,2,3]` or `[1.5,2.5,3.5]` — and
 /// appends its `dimension` elements to the child values builder.
 fn push_vector_value(
@@ -1129,11 +1169,13 @@ fn push_vector_value(
     dimension: usize,
     values: &mut VectorValuesBuilder,
 ) -> Result<(), ArrowError> {
-    let elems: Vec<serde_json::Value> =
-        // The JSON error quotes a cell of the wrong type.
-        serde_json::from_slice(cell).map_err(|_| {
-            ArrowError::InvalidArgumentError("VECTOR value must be a JSON array".to_string())
-        })?;
+    // Elements stay as their tokens: a number too small for f64 parses to a
+    // zero that only the token can tell from a real one. The JSON error quotes
+    // a cell of the wrong type, so it is not kept.
+    let elems: Vec<&serde_json::value::RawValue> = serde_json::from_slice(cell).map_err(|_| {
+        ArrowError::InvalidArgumentError("VECTOR value must be a JSON array".to_string())
+    })?;
+    check_vector_room(values, dimension)?;
     if elems.len() != dimension {
         return Err(ArrowError::InvalidArgumentError(format!(
             "VECTOR expected {dimension} elements, got {}",
@@ -1145,7 +1187,7 @@ fn push_vector_value(
     match values {
         VectorValuesBuilder::Int32(builder) => {
             for elem in elems {
-                let v = elem.as_i64().ok_or_else(|| {
+                let v: i64 = elem.get().parse().map_err(|_| {
                     ArrowError::InvalidArgumentError(
                         "VECTOR(INT) element must be a JSON integer".to_string(),
                     )
@@ -1155,15 +1197,24 @@ fn push_vector_value(
         }
         VectorValuesBuilder::Float32(builder) => {
             for elem in elems {
-                let v = elem.as_f64().ok_or_else(|| {
-                    ArrowError::InvalidArgumentError(
-                        "VECTOR(FLOAT) element must be a JSON number".to_string(),
-                    )
-                })?;
+                let token = elem.get();
+                // Only a number starts this way; the float parser would also
+                // take words such as `inf`.
+                let v: f64 = token
+                    .parse()
+                    .ok()
+                    .filter(|_| token.starts_with(|c: char| c == '-' || c.is_ascii_digit()))
+                    .ok_or_else(|| {
+                        ArrowError::InvalidArgumentError(
+                            "VECTOR(FLOAT) element must be a JSON number".to_string(),
+                        )
+                    })?;
                 let narrowed = v as f32;
-                // Outside f32 in either direction: too large, or too small to
-                // be anything but zero.
-                if (narrowed.is_infinite() && v.is_finite()) || (narrowed == 0.0 && v != 0.0) {
+                // Outside f32 in either direction: too large, or a nonzero
+                // significand too small to be anything but zero.
+                let significand = token.split(['e', 'E']).next().unwrap_or(token);
+                let written_nonzero = significand.bytes().any(|b| (b'1'..=b'9').contains(&b));
+                if !narrowed.is_finite() || (narrowed == 0.0 && written_nonzero) {
                     return Err(out_of_range("VECTOR element"));
                 }
                 builder.append_value(narrowed);
@@ -1505,7 +1556,7 @@ mod tests {
         let parser = JsonChunkParser {
             row_types: vec![RowType::text("t", true, 64, 256)],
         };
-        for expected_rows in [-1, 0, 1, 3] {
+        for expected_rows in [0, 1, 3] {
             let err = parser
                 .parse_chunk(br#"["1"],["2"]"#.to_vec(), Some(expected_rows))
                 .unwrap_err();
@@ -1516,6 +1567,14 @@ mod tests {
                 ),
             );
         }
+        // No body can match it, so it is not reported as a damaged one.
+        assert_eq!(
+            parser
+                .parse_chunk(br#"["1"],["2"]"#.to_vec(), Some(-1))
+                .unwrap_err()
+                .to_string(),
+            "Invalid argument error: advertised row count is negative",
+        );
         for expected_rows in [Some(2), None] {
             let batches = parser
                 .parse_chunk(br#"["1"],["2"]"#.to_vec(), expected_rows)
@@ -1557,7 +1616,7 @@ mod tests {
             let err = parser.parse_chunk(data.to_vec(), None).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "Json error: Malformed JSON chunk: chunk has data but no column metadata",
+                "Invalid argument error: chunk has data but no column metadata",
             );
         }
         for data in [&b""[..], b" \t\r\n"] {
@@ -1633,6 +1692,9 @@ mod tests {
             (VectorElementType::Int32, "[-2147483649]"),
             (VectorElementType::Float32, "[1e100]"),
             (VectorElementType::Float32, "[1e-100]"),
+            // Zero and infinity as f64 already.
+            (VectorElementType::Float32, "[1e-400]"),
+            (VectorElementType::Float32, "[-1e400]"),
         ] {
             let parser = JsonChunkParser {
                 row_types: vec![RowType::vector("v", true, 1, element_type)],
@@ -1654,6 +1716,8 @@ mod tests {
             (VectorElementType::Float32, "[0.1]"),
             (VectorElementType::Float32, "[0.0]"),
             (VectorElementType::Float32, "[-0.0]"),
+            (VectorElementType::Float32, "[0e10]"),
+            (VectorElementType::Int32, "[ 1 ]"),
             // Subnormal in f32.
             (VectorElementType::Float32, "[1e-45]"),
         ] {
@@ -2325,6 +2389,22 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "Invalid argument error: timestamp out of range",
+        );
+    }
+
+    #[test]
+    fn null_vectors_cannot_outgrow_one_array() {
+        // 2 GiB of child values is 131072 rows of 4096 four-byte elements; the
+        // check is on the builder, so a few rows show it without the memory.
+        let mut values =
+            VectorValuesBuilder::Int32(arrow::array::PrimitiveBuilder::with_capacity(0));
+        check_vector_room(&values, 4096).unwrap();
+        push_vector_placeholders(&mut values, 4096);
+        assert_eq!(
+            check_vector_room(&values, i32::MAX as usize / 4)
+                .unwrap_err()
+                .to_string(),
+            "Invalid argument error: VECTOR column exceeds 2 GiB in one chunk",
         );
     }
 

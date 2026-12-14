@@ -9,5 +9,7 @@ category: bugfix
 - Fixed a JSON result that has rows or remote chunks but no `rowtype` being returned as an empty result; reading it is now an error. The same applies to a JSON result with remote chunks but no inline rowset. (snowflakedb/drivers#1398)
 - Fixed column metadata with an unsupported precision or scale reaching the decoders: a `FIXED` precision outside 1 to 38, a `FIXED` scale above its precision, a `TIME` or timestamp scale above 9, or a `VECTOR` dimension above 4096 is now rejected, also when the metadata comes from a `DatabaseFetchChunk` caller. (snowflakedb/drivers#1398)
 - Fixed a result with no inline chunk losing every remote chunk after the first when the prefetch memory budget admits one chunk at a time. (snowflakedb/drivers#1398)
+- Fixed an Arrow result whose first remote chunk has no rows losing its columns when there is no inline chunk. (snowflakedb/drivers#1398)
+- Fixed `VECTOR` values in JSON chunks decoding to wrong numbers: an integer element outside 32 bits or a float element outside the 32-bit float range is now an error, as is a chunk whose `VECTOR` column would pass 2 GiB once decoded. A `VECTOR` column must declare exactly one element field. (snowflakedb/drivers#1398)
 - Fixed an empty JSON chunk failing to decode when the result has a `FIXED` column. (snowflakedb/drivers#1398)
 - Fixed `ResultSetGetChunks` reporting an inline chunk's `row_count` from the statement's update count. It is now the number of rows in the inline payload, and unset when that is not known. (snowflakedb/drivers#1398)

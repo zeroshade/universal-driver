@@ -33,9 +33,9 @@ PyObject* DecimalFromIntConverter::toPyObject(int64_t rowIndex) const {
   if (ArrowArrayViewIsNull(m_array, rowIndex)) {
     Py_RETURN_NONE;
   }
-  int64_t val = getFixedInt64(m_array, rowIndex);
-  py::UniqueRef decimal(PyObject_CallFunction(m_pyDecimalConstructor.get(), "L", val));
-  return PyObject_CallMethod(decimal.get(), "scaleb", "i", -m_scale);
+  const ScaledInt64Text text(getFixedInt64(m_array, rowIndex), m_scale);
+  // Decimal arithmetic would round to the caller's active context.
+  return PyObject_CallFunction(m_pyDecimalConstructor.get(), "s", text.value);
 }
 
 NumpyDecimalConverter::NumpyDecimalConverter(ArrowArrayView* array, int /* precision */, int scale,

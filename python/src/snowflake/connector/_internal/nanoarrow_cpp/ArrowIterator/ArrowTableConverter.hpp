@@ -53,8 +53,7 @@ class ArrowTableConverter {
 
   void convertTimestampTZColumn_nanoarrow(ArrowSchemaView* field, ArrowArrayView* columnArray, int scale, int byteLength, const std::string& timezone);
 
-  template <typename T>
-  double convertScaledFixedNumberToDouble(unsigned int scale, T originalValue);
+  double convertScaledFixedNumberToDouble(unsigned int scale, int64_t coefficient);
 
   const bool m_convert_number_to_decimal;
   const bool m_force_microsecond_precision;

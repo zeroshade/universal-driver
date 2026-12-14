@@ -21,7 +21,16 @@ impl ParseChunk for ArrowChunkParser {
         data: Vec<u8>,
         _expected_rows: Option<i32>,
     ) -> Result<Vec<RecordBatch>, ArrowError> {
-        decode_ipc_in_place(data).map(|(_, batches)| batches)
+        // A zero-row chunk still says what the columns are; as the first chunk
+        // of a result with no inline payload it is the only place they come
+        // from.
+        decode_ipc_in_place(data).map(|(schema, batches)| {
+            if batches.is_empty() {
+                vec![RecordBatch::new_empty(schema)]
+            } else {
+                batches
+            }
+        })
     }
 }
 
@@ -109,13 +118,16 @@ mod tests {
     }
 
     #[test]
-    fn schema_only_stream_yields_no_batches() {
+    fn schema_only_stream_yields_an_empty_batch_with_its_schema() {
         let schema = batch(vec![], vec![]).schema();
         let data = StreamWriter::try_new(Vec::new(), &schema)
             .unwrap()
             .into_inner()
             .unwrap();
-        assert!(ArrowChunkParser.parse_chunk(data, None).unwrap().is_empty());
+        let batches = ArrowChunkParser.parse_chunk(data, None).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 0);
+        assert_eq!(batches[0].schema(), schema);
     }
 
     #[test]

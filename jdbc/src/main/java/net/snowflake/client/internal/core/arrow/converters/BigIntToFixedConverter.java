@@ -1,7 +1,6 @@
 package net.snowflake.client.internal.core.arrow.converters;
 
 import java.math.BigDecimal;
-import java.nio.ByteBuffer;
 import net.snowflake.client.api.exception.ErrorCode;
 import net.snowflake.client.api.resultset.SnowflakeType;
 import net.snowflake.client.internal.api.implementation.exception.SFSQLException;
@@ -11,7 +10,6 @@ import net.snowflake.client.internal.util.SnowflakeUtil;
 public class BigIntToFixedConverter extends AbstractArrowVectorConverter {
   protected final Column bigColumn;
   protected int sfScale;
-  protected ByteBuffer byteBuf = ByteBuffer.allocate(Long.BYTES);
 
   public BigIntToFixedConverter(
       Column fieldVector, int columnIndex, DataConversionContext context) {
@@ -32,8 +30,13 @@ public class BigIntToFixedConverter extends AbstractArrowVectorConverter {
     if (isNull(index)) {
       return null;
     }
-    byteBuf.putLong(0, getLong(index));
-    return byteBuf.array();
+    long value = getLong(index);
+    byte[] bytes = new byte[Long.BYTES];
+    for (int i = bytes.length - 1; i >= 0; i--) {
+      bytes[i] = (byte) value;
+      value >>>= Byte.SIZE;
+    }
+    return bytes;
   }
 
   @Override

@@ -186,6 +186,7 @@ pub(super) fn day_time_from_column(
         // Only simple intervals used Int64 on the wire whenever their nanoseconds fit.
         if let IntColumn::Decimal128(array) = &values
             && !(allow_decimal_narrowing
+                && array.scale() == 0
                 && is_simple_day_time_precision(precision)
                 && decimal128_fits_i64(array))
         {

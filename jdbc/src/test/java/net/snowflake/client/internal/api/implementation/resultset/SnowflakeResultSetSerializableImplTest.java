@@ -171,7 +171,7 @@ class SnowflakeResultSetSerializableImplTest {
   }
 
   @ParameterizedTest
-  @CsvSource({", 7, -1", "0, 0, 0", "2147483647, 1, 2147483648"})
+  @CsvSource({", 7, -1", "7, -1, -1", "0, 0, 0", "2147483647, 1, 2147483648"})
   void shouldPreserveDistributedRowCountThroughSerialization(
       Integer inlineRows, int remoteRows, long expectedRows) throws Exception {
     ResultChunk.Builder inline = ResultChunk.newBuilder().setInline("Zm9v");

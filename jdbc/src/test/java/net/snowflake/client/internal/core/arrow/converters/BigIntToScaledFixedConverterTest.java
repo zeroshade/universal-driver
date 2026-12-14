@@ -8,6 +8,8 @@ import java.nio.ByteBuffer;
 import net.snowflake.client.internal.core.arrow.vector.Column;
 import net.snowflake.client.internal.core.arrow.vector.ColumnBuilder;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 public class BigIntToScaledFixedConverterTest extends BaseConverterTest {
 
@@ -27,6 +29,34 @@ public class BigIntToScaledFixedConverterTest extends BaseConverterTest {
       assertArrayEquals(
           ByteBuffer.allocate(Long.BYTES).putLong(0, 123_456L).array(), converter.toBytes(0));
       assertTrue(converter.toBoolean(2));
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "9007199254740995, 1, 900719925474099.5",
+    "-9007199254740995, 1, -900719925474099.5",
+    "123456789012345678, 3, 123456789012345.67"
+  })
+  void shouldRoundScaledBigIntToDoubleOnlyAfterScaling(
+      long coefficient, int scale, double expected) {
+    try (Column vector = ColumnBuilder.of("col", Column.PhysicalKind.INT64, fixedMeta(18, scale))) {
+      ColumnBuilder.set(vector, 0, coefficient);
+      BigIntToScaledFixedConverter converter =
+          new BigIntToScaledFixedConverter(vector, 0, this, scale);
+
+      assertEquals(expected, converter.toDouble(0));
+    }
+  }
+
+  @Test
+  void shouldRoundScaledBigIntToFloatWithoutAnIntermediateDouble() {
+    try (Column vector = ColumnBuilder.of("col", Column.PhysicalKind.INT64, fixedMeta(18, 9))) {
+      // The exact value is just above the midpoint between two floats.
+      ColumnBuilder.set(vector, 0, 16_777_217_000_000_001L);
+      BigIntToScaledFixedConverter converter = new BigIntToScaledFixedConverter(vector, 0, this, 9);
+
+      assertEquals(16_777_218.0f, converter.toFloat(0));
     }
   }
 

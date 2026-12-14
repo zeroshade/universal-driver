@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray};
-use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Schema, TimeUnit};
+use arrow::array::ArrayRef;
+use arrow::datatypes::{DataType, Field, FieldRef, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use snafu::ResultExt;
 
@@ -9,65 +9,17 @@ use crate::arrow::converters::TimezoneProvider;
 use crate::arrow::error::{
     ColumnConvertSnafu, InvalidScaleSnafu, PlanError, UnsupportedSnowflakeTypeSnafu,
 };
-use crate::arrow::fixed_i64::{decimal128_fits_i64, is_simple_day_time_precision};
 use crate::arrow::plan::reject_nested_arrow_type;
 
+use self::collection::DecimalWidth;
+
+mod collection;
 mod fixed;
 mod int_values;
 mod interval;
 mod time;
 mod timestamp;
 mod utils;
-
-#[derive(Default)]
-pub(super) struct CollectionDecimalWidths {
-    columns: Vec<(usize, bool)>,
-}
-
-impl CollectionDecimalWidths {
-    pub(super) fn from_schema(schema: &Schema) -> Self {
-        let columns = schema
-            .fields()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, field)| {
-                let DataType::Decimal128(_, scale) = *field.data_type() else {
-                    return None;
-                };
-                let narrowable = match logical_type(field) {
-                    Some("FIXED") => fixed::decimal_scale(field, scale).is_some(),
-                    Some("INTERVAL_DAY_TIME") => is_simple_day_time_precision(
-                        field
-                            .metadata()
-                            .get("precision")
-                            .and_then(|p| p.parse().ok()),
-                    ),
-                    _ => false,
-                };
-                narrowable.then_some((index, false))
-            })
-            .collect();
-        Self { columns }
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.columns.is_empty()
-    }
-
-    pub(super) fn observe_batch(&mut self, batch: &RecordBatch) {
-        for (index, keep_decimal) in &mut self.columns {
-            // A batch that lacks the column or holds another width says
-            // nothing about the Decimal128 batches, and converts on its own.
-            let decimals = batch
-                .columns()
-                .get(*index)
-                .and_then(|column| column.as_primitive_opt::<Decimal128Type>());
-            if let (false, Some(decimals)) = (*keep_decimal, decimals) {
-                *keep_decimal = !decimal128_fits_i64(decimals);
-            }
-        }
-    }
-}
 
 pub(crate) struct TableConverter {
     number_to_decimal: bool,
@@ -89,33 +41,34 @@ impl TableConverter {
     }
 
     pub(crate) fn convert_batch(&self, batch: RecordBatch) -> Result<RecordBatch, PlanError> {
-        self.convert_collected_batch(batch, &CollectionDecimalWidths::default())
+        self.convert_batch_with_widths(batch, &[])
     }
 
-    pub(super) fn convert_collected_batch(
+    pub(super) fn convert_collected_batches(
+        &self,
+        batches: Vec<RecordBatch>,
+    ) -> Result<Vec<RecordBatch>, PlanError> {
+        let widths = DecimalWidth::resolve(&batches)?;
+        batches
+            .into_iter()
+            .map(|batch| self.convert_batch_with_widths(batch, &widths))
+            .collect()
+    }
+
+    fn convert_batch_with_widths(
         &self,
         batch: RecordBatch,
-        widths: &CollectionDecimalWidths,
+        widths: &[DecimalWidth],
     ) -> Result<RecordBatch, PlanError> {
-        if !self.needs_conversion(batch.schema_ref())? {
+        if !self.needs_conversion(batch.schema_ref(), widths)? {
             return Ok(batch);
         }
 
         let (schema, columns, _) = batch.into_parts();
         let mut converted_columns = Vec::with_capacity(columns.len());
         let mut converted_fields = Vec::with_capacity(columns.len());
-        let mut decimal_columns = widths.columns.iter().copied().peekable();
         for (index, (field, column)) in schema.fields().iter().zip(columns).enumerate() {
-            let width = decimal_columns.next_if(|&(col, _)| col == index);
-            // Only a Decimal128 column stays as it is; an integer batch of the
-            // same column still needs its scale applied.
-            let keep_wide = matches!(width, Some((_, true)))
-                && matches!(column.data_type(), DataType::Decimal128(..));
-            let (field, column) = if keep_wide {
-                (Arc::clone(field), column)
-            } else {
-                self.convert_column(field, column, width.is_some())?
-            };
+            let (field, column) = self.convert_column(field, column, widths.get(index))?;
             converted_fields.push(field);
             converted_columns.push(column);
         }
@@ -137,9 +90,13 @@ impl TableConverter {
         Ok(Schema::new_with_metadata(fields, schema.metadata))
     }
 
-    fn needs_conversion(&self, schema: &Schema) -> Result<bool, PlanError> {
-        for field in schema.fields() {
-            if field_needs_conversion(field)? {
+    fn needs_conversion(
+        &self,
+        schema: &Schema,
+        widths: &[DecimalWidth],
+    ) -> Result<bool, PlanError> {
+        for (index, field) in schema.fields().iter().enumerate() {
+            if field_needs_conversion(field, widths.get(index))? {
                 return Ok(true);
             }
         }
@@ -159,7 +116,9 @@ impl TableConverter {
                 }
                 Ok(time::data_type(scale))
             }
-            Some("INTERVAL_DAY_TIME") => Ok(DataType::Duration(TimeUnit::Nanosecond)),
+            Some("INTERVAL_DAY_TIME") if interval::needs_conversion(field) => {
+                Ok(DataType::Duration(TimeUnit::Nanosecond))
+            }
             Some("TIMESTAMP_NTZ") => timestamp::schema_type(
                 field,
                 "TIMESTAMP_NTZ",
@@ -194,11 +153,20 @@ impl TableConverter {
         &self,
         field: &FieldRef,
         column: ArrayRef,
-        known_fits_i64: bool,
+        width: Option<&DecimalWidth>,
     ) -> Result<(FieldRef, ArrayRef), PlanError> {
+        if let Some(DecimalWidth::Exact(output)) = width {
+            return collection::convert_exact(field, column, output);
+        }
         let column = match logical_type(field) {
             Some("FIXED") => {
-                return fixed::convert(field, column, self.number_to_decimal, known_fits_i64);
+                return fixed::convert(
+                    field,
+                    column,
+                    self.number_to_decimal,
+                    matches!(width, Some(DecimalWidth::Narrow(_))),
+                    matches!(width, Some(DecimalWidth::Narrow(DataType::Int64))),
+                );
             }
             Some("TIME") => time::convert(field, column),
             Some("INTERVAL_DAY_TIME") => interval::convert(field, column),
@@ -235,13 +203,22 @@ fn logical_type(field: &Field) -> Option<&str> {
     field.metadata().get("logicalType").map(String::as_str)
 }
 
-fn field_needs_conversion(field: &Field) -> Result<bool, PlanError> {
+fn field_needs_conversion(field: &Field, width: Option<&DecimalWidth>) -> Result<bool, PlanError> {
+    if let Some(DecimalWidth::Exact(output)) = width {
+        return Ok(output.as_ref() != field);
+    }
     match logical_type(field) {
         Some("FIXED") => Ok(fixed::conversion_scale(field)?.is_some_and(|scale| {
-            scale > 0 || matches!(field.data_type(), DataType::Decimal128(_, _))
+            scale > 0
+                || matches!(field.data_type(), DataType::Decimal128(_, _))
+                || (matches!(width, Some(DecimalWidth::Narrow(DataType::Int64)))
+                    && matches!(
+                        field.data_type(),
+                        DataType::Int8 | DataType::Int16 | DataType::Int32
+                    ))
         })),
+        Some("INTERVAL_DAY_TIME") => Ok(interval::needs_conversion(field)),
         Some("TIME")
-        | Some("INTERVAL_DAY_TIME")
         | Some("TIMESTAMP_NTZ")
         | Some("TIMESTAMP_LTZ")
         | Some("TIMESTAMP_TZ")

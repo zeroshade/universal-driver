@@ -670,6 +670,20 @@ impl Data {
                 }
             },
             Some("json") => match (self.rowset, self.row_type, chunk_download_data) {
+                // Rows without columns cannot be decoded, whether the rowtype
+                // is absent or empty, and remote chunks without the inline
+                // rowset that always precedes them mean the response was cut
+                // short.
+                (rowset, rowtype, chunk_download_data)
+                    if (rowset.is_none() || rowtype.as_ref().is_none_or(Vec::is_empty))
+                        && (rowset.as_ref().is_some_and(|rows| !rows.is_empty())
+                            || chunk_download_data
+                                .as_ref()
+                                .is_some_and(|chunks| !chunks.is_empty())) =>
+                {
+                    tracing::error!("JSON result has rows but no rowtype or no inline rowset");
+                    RowsetData::Incomplete
+                }
                 (Some(rowset), Some(rowtype), Some(chunk_download_data)) => {
                     RowsetData::JsonMultiChunk {
                         rowset,
@@ -678,9 +692,6 @@ impl Data {
                     }
                 }
                 (Some(rowset), Some(rowtype), None) => RowsetData::JsonRowset { rowset, rowtype },
-                // Rows without a rowtype cannot be decoded, and remote chunks
-                // without the inline rowset that always precedes them mean the
-                // response was cut short.
                 (rowset, _, chunk_download_data)
                     if rowset.as_ref().is_some_and(|rows| !rows.is_empty())
                         || chunk_download_data
@@ -1100,14 +1111,17 @@ fn parse_vector_row_type(
         message: format!("VECTOR column '{name}' has dimension {raw_dim}"),
     })?;
 
-    let element_field =
-        value
-            .fields
-            .as_ref()
-            .and_then(|f| f.first())
-            .context(MissingParameterSnafu {
-                parameter: format!("row type -> fields for VECTOR column '{name}'"),
-            })?;
+    // Exactly one: a second declaration could contradict the first.
+    let element_field = value
+        .fields
+        .as_deref()
+        .and_then(|fields| match fields {
+            [element] => Some(element),
+            _ => None,
+        })
+        .context(MissingParameterSnafu {
+            parameter: format!("row type -> a single element field for VECTOR column '{name}'"),
+        })?;
     let element_type = if element_field.type_.eq_ignore_ascii_case("FIXED") {
         query_types::VectorElementType::Int32
     } else if element_field.type_.eq_ignore_ascii_case("REAL") {
@@ -1600,6 +1614,9 @@ mod tests {
         for payload in [
             r#""rowset": [["1"]]"#,
             r#""rowset": [], "chunks": [{"url": "https://example.com/c", "rowCount": 1, "uncompressedSize": 5, "compressedSize": 5}]"#,
+            // An empty rowtype describes no columns either.
+            r#""rowtype": [], "rowset": [["1"]]"#,
+            r#""rowtype": [], "rowset": [], "chunks": [{"url": "https://example.com/c", "rowCount": 1, "uncompressedSize": 5, "compressedSize": 5}]"#,
         ] {
             let json = format!(
                 r#"{{"data": {{"queryResultFormat": "json", {payload}}}, "success": true}}"#
@@ -1638,6 +1655,37 @@ mod tests {
             response.data.into_rowset_data(),
             RowsetData::NoData
         ));
+    }
+
+    #[test]
+    fn vector_needs_exactly_one_element_field() {
+        let field = |type_: &str| FieldMetadata {
+            type_: type_.to_string(),
+            name: None,
+            nullable: true,
+            length: None,
+            scale: None,
+            precision: None,
+            byte_length: None,
+            ext_type_name: None,
+            fields: None,
+        };
+        let vector = |fields| RowType {
+            name: "v".to_string(),
+            type_: "vector".to_string(),
+            nullable: true,
+            vector_dimension: Some(3),
+            fields,
+            ..Default::default()
+        };
+        for fields in [
+            None,
+            Some(vec![]),
+            Some(vec![field("fixed"), field("real")]),
+        ] {
+            assert!(crate::query_types::RowType::try_from(&vector(fields)).is_err());
+        }
+        crate::query_types::RowType::try_from(&vector(Some(vec![field("REAL")]))).unwrap();
     }
 
     #[test]

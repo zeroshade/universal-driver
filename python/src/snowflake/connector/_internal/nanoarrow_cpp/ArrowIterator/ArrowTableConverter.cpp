@@ -1,6 +1,10 @@
 #include "ArrowTableConverter.hpp"
 
+#include <locale.h>
+
+#include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 
 #include "FixedInt64.hpp"
@@ -9,6 +13,22 @@
 #include "Util/time.hpp"
 
 namespace sf {
+
+namespace {
+
+struct CNumericLocale {
+#ifdef _WIN32
+  const _locale_t value = _create_locale(LC_NUMERIC, "C");
+  ~CNumericLocale() { if (value) _free_locale(value); }
+  double parse(const char* text, char** end) const { return _strtod_l(text, end, value); }
+#else
+  const locale_t value = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+  ~CNumericLocale() { if (value) freelocale(value); }
+  double parse(const char* text, char** end) const { return strtod_l(text, end, value); }
+#endif
+};
+
+}  // namespace
 
 Logger* ArrowTableConverter::logger = new Logger("snowflake.connector.ArrowTableConverter");
 
@@ -189,6 +209,10 @@ void ArrowTableConverter::convertIfNeeded(ArrowSchema* columnSchema,
     }
 
     case SnowflakeType::Type::INTERVAL_DAY_TIME: {
+      if (columnSchemaView.type == NANOARROW_TYPE_DECIMAL128 &&
+          columnSchemaView.decimal_scale != 0) {
+        break;
+      }
       int scale = 9;
       if (metadata != nullptr) {
         ArrowStringView scaleString = ArrowCharView(nullptr);
@@ -379,23 +403,23 @@ void ArrowTableConverter::narrowFixedNumberColumnToInt64(
   ArrowArrayMove(newArray, columnArray->array);
 }
 
-template <typename T>
 double ArrowTableConverter::convertScaledFixedNumberToDouble(
-    unsigned int scale, T originalValue) {
-  if (scale < 9) {
-    return static_cast<double>(originalValue) /
-           sf::internal::powTenSB4[scale];
+    unsigned int scale, int64_t coefficient) {
+  constexpr int64_t maxExactInteger = int64_t{1} << 53;
+  if (scale < 9 && coefficient >= -maxExactInteger && coefficient <= maxExactInteger) {
+    // Both operands are exact, so division is the only rounding step.
+    return static_cast<double>(coefficient) / sf::internal::powTenSB4[scale];
   }
-  std::string valStr = std::to_string(originalValue);
-  int negative = valStr.at(0) == '-' ? 1 : 0;
-  unsigned int digits = valStr.length() - negative;
-  if (digits <= scale) {
-    int numZeroes = scale - digits + 1;
-    valStr.insert(negative, std::string(numZeroes, '0'));
+  static const CNumericLocale locale;
+  if (!locale.value) throw std::runtime_error("Unable to create the C numeric locale");
+
+  const ScaledInt64Text text(coefficient, scale);
+  char* end;
+  const double value = locale.parse(text.value, &end);
+  if (end == text.value || *end != '\0') {
+    throw std::invalid_argument("Invalid scaled FIXED value");
   }
-  valStr.insert(valStr.length() - scale, ".");
-  std::size_t offset = 0;
-  return std::stod(valStr, &offset);
+  return value;
 }
 
 void ArrowTableConverter::convertScaledFixedNumberColumn_nanoarrow(

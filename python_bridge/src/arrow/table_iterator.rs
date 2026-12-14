@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyType;
 use sf_core::utils::sync::MutexRecoverExt;
 
-use super::table::{CollectionDecimalWidths, TableConverter};
+use super::table::TableConverter;
 use crate::arrow::error::{PlanError, StreamError, wrap_row_conversion};
 use crate::arrow::stream::RowStream;
 
@@ -186,29 +186,14 @@ impl ArrowStreamTableIterator {
     }
 
     fn take_converted_batches(&mut self) -> Result<Vec<RecordBatch>, TakeError> {
-        let mut widths = CollectionDecimalWidths::from_schema(self.wire_schema.as_ref());
-        let resolve_widths = !widths.is_empty();
+        // Convert after the last read so narrower batches retain their exact coefficients.
         let mut batches = Vec::new();
         let mut stream = self.stream.lock_recover();
-
         while let Some(batch) = stream.load_next_batch()? {
-            if resolve_widths {
-                // Even the first narrow batch must retain exact mantissas if a later batch is wide.
-                widths.observe_batch(&batch);
-                batches.push(batch);
-            } else {
-                batches.push(self.converter.convert_batch(batch)?);
-            }
+            batches.push(batch);
         }
-
-        if resolve_widths {
-            Ok(batches
-                .into_iter()
-                .map(|batch| self.converter.convert_collected_batch(batch, &widths))
-                .collect::<Result<_, _>>()?)
-        } else {
-            Ok(batches)
-        }
+        drop(stream);
+        Ok(self.converter.convert_collected_batches(batches)?)
     }
 
     fn all_batches(&mut self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
@@ -276,9 +261,13 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use arrow::array::{Int32Array, Int64Array, StringArray, StructArray};
+    use arrow::array::{
+        ArrayRef, AsArray, Decimal128Array, Int16Array, Int32Array, Int64Array,
+        RecordBatchIterator, StringArray, StructArray,
+    };
     use arrow::buffer::NullBuffer;
-    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use arrow::compute::concat_batches;
+    use arrow::datatypes::{DataType, Decimal128Type, Field, Int64Type, Schema, TimeUnit};
     use arrow::record_batch::RecordBatch;
     use pyo3::exceptions::PyStopIteration;
 
@@ -418,6 +407,110 @@ mod tests {
                 .to_string()
                 .contains("unsupported Snowflake type: DECFLOAT")
         );
+    }
+
+    #[test]
+    fn collection_unifies_native_integer_and_decimal_batches_in_either_order() {
+        let wide_value = i128::from(i64::MAX) + 1;
+        let fixed = metadata("FIXED", &[("precision", "38"), ("scale", "2")]);
+        let interval = metadata("INTERVAL_DAY_TIME", &[("precision", "146"), ("scale", "9")]);
+        let unscaled = metadata("FIXED", &[("precision", "38"), ("scale", "0")]);
+        let make_batch = |number: ArrayRef, nanos: ArrayRef, small: ArrayRef| {
+            let schema = Schema::new(vec![
+                Field::new("number", number.data_type().clone(), true).with_metadata(fixed.clone()),
+                Field::new("interval", nanos.data_type().clone(), true)
+                    .with_metadata(interval.clone()),
+                Field::new("small", small.data_type().clone(), true)
+                    .with_metadata(unscaled.clone()),
+            ]);
+            RecordBatch::try_new(Arc::new(schema), vec![number, nanos, small]).unwrap()
+        };
+        let integer = make_batch(
+            Arc::new(Int16Array::from(vec![Some(-12345), None])),
+            Arc::new(Int64Array::from(vec![Some(-1234), None])),
+            Arc::new(Int32Array::from(vec![Some(1), None])),
+        );
+        let decimal = make_batch(
+            Arc::new(
+                Decimal128Array::from(vec![wide_value])
+                    .with_precision_and_scale(38, 2)
+                    .unwrap(),
+            ),
+            Arc::new(
+                Decimal128Array::from(vec![wide_value])
+                    .with_precision_and_scale(38, 0)
+                    .unwrap(),
+            ),
+            Arc::new(
+                Decimal128Array::from(vec![3])
+                    .with_precision_and_scale(38, 0)
+                    .unwrap(),
+            ),
+        );
+        let initial = make_batch(
+            Arc::new(Int64Array::from(Vec::<i64>::new())),
+            Arc::new(Int64Array::from(Vec::<i64>::new())),
+            Arc::new(Int64Array::from(Vec::<i64>::new())),
+        );
+        for wide_first in [false, true] {
+            let mut batches = [integer.clone(), decimal.clone()];
+            if wide_first {
+                batches.swap(0, 1);
+            }
+            let reader = RecordBatchIterator::new(
+                std::iter::once(initial.clone()).chain(batches).map(Ok),
+                initial.schema(),
+            );
+            let mut iterator = ArrowStreamTableIterator::from_stream(
+                RowStream::from_reader(Box::new(reader)),
+                None,
+                false,
+                false,
+            );
+
+            let converted = iterator.take_converted_batches().unwrap();
+            let expected_schema = Arc::new(Schema::new(vec![
+                decimal.schema().field(0).clone(),
+                decimal.schema().field(1).clone(),
+                decimal
+                    .schema()
+                    .field(2)
+                    .clone()
+                    .with_data_type(DataType::Int64),
+            ]));
+            for batch in &converted {
+                assert_eq!(batch.schema(), expected_schema);
+            }
+            let combined = concat_batches(&expected_schema, &converted).unwrap();
+            for (index, small) in [-12345, -1234].into_iter().enumerate() {
+                let expected = if wide_first {
+                    vec![Some(wide_value), Some(small), None]
+                } else {
+                    vec![Some(small), None, Some(wide_value)]
+                };
+                assert_eq!(
+                    combined
+                        .column(index)
+                        .as_primitive::<Decimal128Type>()
+                        .iter()
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+            let expected = if wide_first {
+                vec![Some(3), Some(1), None]
+            } else {
+                vec![Some(1), None, Some(3)]
+            };
+            assert_eq!(
+                combined
+                    .column(2)
+                    .as_primitive::<Int64Type>()
+                    .iter()
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]

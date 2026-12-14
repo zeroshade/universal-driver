@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import ctypes
+import errno
+import locale
 
 from datetime import timedelta
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 
 import pytest
 
@@ -15,6 +17,7 @@ from snowflake.connector._internal.arrow_stream_utils import (
     create_row_iterator,
     create_table_iterator,
 )
+from snowflake.connector.errors import InterfaceError
 from tests.helpers.arrow_stream import ArrowArrayStream
 
 
@@ -38,11 +41,11 @@ def _fixed_batch(values: list[int | None], scale: int, *, decimal: bool, precisi
     return pa.record_batch([pa.array(data, type=data_type)], schema=pa.schema([field]))
 
 
-def _interval_batch(values: list[int | None], precision: int, *, decimal: bool) -> pa.RecordBatch:
-    data_type = pa.decimal128(38, 0) if decimal else pa.int64()
+def _interval_batch(values: list[int | None], precision: int, *, decimal: bool, physical_scale: int = 0) -> pa.RecordBatch:
+    data_type = pa.decimal128(38, physical_scale) if decimal else pa.int64()
     metadata = {"logicalType": "INTERVAL_DAY_TIME", "precision": str(precision), "scale": "9"}
     field = pa.field("iv", data_type, metadata=metadata)
-    data = [Decimal(n) if n is not None else None for n in values] if decimal else values
+    data = [_scaled(n, physical_scale) if n is not None else None for n in values] if decimal else values
     return pa.record_batch([pa.array(data, type=data_type)], schema=pa.schema([field]))
 
 
@@ -76,6 +79,47 @@ def test_cython_fixed_in_range_rows_match_int64(scale, use_numpy):
     actual = _rows(use_numpy, decimal)
     assert actual == expected
     assert [type(row[0]) for row in actual] == [type(row[0]) for row in expected]
+
+
+@pytest.mark.parametrize("decimal", [False, True], ids=["int64", "decimal128"])
+def test_cython_fixed_scaled_rows_ignore_decimal_context(decimal):
+    batch = _fixed_batch([12345, -12340, None], 2, decimal=decimal)
+    with localcontext(prec=3) as context:
+        context.traps[Inexact] = True
+        rows = _rows(False, batch)
+
+    assert rows == [(Decimal("123.45"),), (Decimal("-123.40"),), (None,)]
+    assert rows[1][0].as_tuple() == Decimal("-123.40").as_tuple()
+
+
+@pytest.mark.parametrize("decimal_comma", [False, True], ids=["decimal-point", "decimal-comma"])
+def test_cython_fixed_scaled_doubles_round_once_irrespective_of_locale(decimal_comma):
+    previous = locale.setlocale(locale.LC_NUMERIC)
+    try:
+        if decimal_comma:
+            for candidate in ("de_DE.UTF-8", "fr_FR.UTF-8", "German_Germany"):
+                try:
+                    locale.setlocale(locale.LC_NUMERIC, candidate)
+                except locale.Error:
+                    continue
+                if locale.localeconv()["decimal_point"] == ",":
+                    break
+            else:
+                pytest.skip("decimal-comma locale unavailable")
+        else:
+            locale.setlocale(locale.LC_NUMERIC, "C")
+
+        values = [9_007_199_254_740_995, -9_007_199_254_740_995, 1_234_567_890, INT64_MIN, None]
+        for scale in (1, 9):
+            for decimal in (False, True):
+                stream = _export_batches(_fixed_batch(values, scale, decimal=decimal))
+                (batch,) = _table_iterator(stream, number_to_decimal=False)
+                assert batch.column(0).type == pa.float64()
+                assert batch.column(0).to_pylist() == [
+                    float(_scaled(n, scale)) if n is not None else None for n in values
+                ]
+    finally:
+        locale.setlocale(locale.LC_NUMERIC, previous)
 
 
 @pytest.mark.parametrize("scale", [0, 5])
@@ -187,6 +231,28 @@ def use_core_arrow(request):
     return request.param
 
 
+def test_scaled_simple_interval_is_not_narrowed(use_core_arrow):
+    np = pytest.importorskip("numpy")
+    batch = _interval_batch([1230], SIMPLE_INTERVAL_PRECISION, decimal=True, physical_scale=1)
+    context = ArrowConverterContext()
+
+    row_stream = _export_batches(batch)
+    ((value,),) = create_row_iterator(
+        ctypes.addressof(row_stream), context=context, use_numpy=True, use_core_arrow=use_core_arrow
+    )
+    assert value.dtype == np.dtype("timedelta64[ms]")
+    assert value == np.timedelta64(0, "ms")
+
+    table_stream = _export_batches(batch)
+    (converted,) = create_table_iterator(ctypes.addressof(table_stream), context=context, use_core_arrow=use_core_arrow)
+    assert converted.equals(batch, check_metadata=True)
+    collection_stream = _export_batches(batch)
+    table = collect_arrow_table(
+        create_table_iterator(ctypes.addressof(collection_stream), context=context, use_core_arrow=use_core_arrow)
+    )
+    assert table.equals(pa.Table.from_batches([batch]), check_metadata=True)
+
+
 def test_collect_nested_fixed_keeps_decimal_children(use_core_arrow):
     scalar = _fixed_batch([1], 0, decimal=True, precision=38)
     nested_type = pa.list_(scalar.schema.field(0).with_name("item"))
@@ -276,6 +342,28 @@ def test_collect_simple_intervals_preserves_wide_nanoseconds(use_core_arrow, wid
     )
 
     assert table.equals(pa.Table.from_batches(batches), check_metadata=True)
+
+
+def test_cython_failed_collection_preparation_cannot_be_retried():
+    wide = _fixed_batch([INT64_MAX + 1], 0, decimal=True)
+    stream = _export_batches(wide)
+    next_callback = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+    get_next = next_callback(stream.get_next)
+    reads = 0
+
+    @next_callback
+    def fail_second_read(stream_ptr, array_ptr):
+        nonlocal reads
+        reads += 1
+        return errno.EIO if reads == 2 else get_next(stream_ptr, array_ptr)
+
+    stream.get_next = ctypes.cast(fail_second_read, ctypes.c_void_p).value
+    iterator = _table_iterator(stream, number_to_decimal=False)
+
+    with pytest.raises(InterfaceError, match="error getting next batch"):
+        iterator.collect_batches()
+    with pytest.raises(InterfaceError, match="earlier Arrow batch collection failed"):
+        iterator.collect_batches()
 
 
 @pytest.mark.parametrize("metadata_scale", [None, b"0", b"5"], ids=["missing", "zero", "nonzero"])

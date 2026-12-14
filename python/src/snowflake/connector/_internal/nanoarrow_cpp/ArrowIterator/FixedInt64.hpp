@@ -1,9 +1,20 @@
 #ifndef PC_FIXEDINT64_HPP
 #define PC_FIXEDINT64_HPP
 
+#include <cinttypes>
+#include <cstdio>
+
 #include "nanoarrow.h"
 
 namespace sf {
+
+struct ScaledInt64Text {
+  ScaledInt64Text(int64_t coefficient, unsigned int scale) {
+    std::snprintf(value, sizeof(value), "%" PRId64 "e-%u", coefficient, scale);
+  }
+
+  char value[sizeof("-9223372036854775808e-4294967295")];
+};
 
 inline bool decimal128ScaleMatches(ArrowStringView logical, int physical) {
   if (physical < 0 || logical.size_bytes == 0) return false;

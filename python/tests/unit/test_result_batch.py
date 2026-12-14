@@ -150,7 +150,9 @@ class TestProperties:
         assert batch.connection is None
 
     @pytest.mark.parametrize("batch_class", [ResultBatch, AsyncResultBatch], ids=["sync", "async"])
-    @pytest.mark.parametrize("row_count, expected", [(None, -1), (0, 0), (42, 42)], ids=["unset", "zero", "positive"])
+    @pytest.mark.parametrize(
+        "row_count, expected", [(None, -1), (-42, -1), (0, 0), (42, 42)], ids=["unset", "negative", "zero", "positive"]
+    )
     def test_rowcount_from_chunk(self, batch_class, row_count, expected):
         chunk = ResultChunk() if row_count is None else ResultChunk(row_count=row_count)
         batch = batch_class(chunk=chunk, description=_make_description("ID"), connection=None)

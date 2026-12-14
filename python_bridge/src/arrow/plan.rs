@@ -196,10 +196,7 @@ impl SnowflakeFieldType {
                 },
             }),
             "INTERVAL_DAY_TIME" => Ok(Self::IntervalDayTime {
-                precision: field
-                    .metadata()
-                    .get("precision")
-                    .and_then(|p| p.parse().ok()),
+                precision: interval_day_time_precision(field),
             }),
             "VECTOR" => {
                 let element_type = match field.data_type() {
@@ -255,6 +252,13 @@ impl LogicalPlan {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { field_types })
     }
+}
+
+pub(super) fn interval_day_time_precision(field: &Field) -> Option<u32> {
+    field
+        .metadata()
+        .get("precision")
+        .and_then(|p| p.parse().ok())
 }
 
 pub(crate) fn is_nested_arrow_type(data_type: &DataType) -> bool {

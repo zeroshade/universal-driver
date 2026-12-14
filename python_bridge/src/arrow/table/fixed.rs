@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, Decimal128Array, Int64Array};
-use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type};
+use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type, Int64Type};
 use snafu::ResultExt;
 
 use super::int_values;
@@ -15,6 +15,7 @@ pub(super) fn convert(
     column: ArrayRef,
     number_to_decimal: bool,
     known_fits_i64: bool,
+    force_int64: bool,
 ) -> Result<(FieldRef, ArrayRef), PlanError> {
     let Some(scale) = conversion_scale(field)? else {
         return Ok((Arc::clone(field), column));
@@ -24,11 +25,15 @@ pub(super) fn convert(
         return Ok((Arc::clone(field), column));
     }
 
-    let field = integer_output_field(field, scale, number_to_decimal)?;
+    let field = integer_output_field(field, scale, number_to_decimal, force_int64)?;
     let column = if scale <= 0 {
         if let Some(decimal) = decimal {
             let values: Vec<i64> = decimal.values().iter().map(|&n| n as i64).collect();
             Arc::new(Int64Array::new(values.into(), decimal.nulls().cloned()))
+        } else if field.data_type() != column.data_type() {
+            Arc::new(int_values::map_primitive::<Int64Type>(
+                &column, "FIXED", Ok,
+            )?)
         } else {
             column
         }
@@ -64,7 +69,7 @@ pub(super) fn empty_field(
     number_to_decimal: bool,
 ) -> Result<FieldRef, PlanError> {
     match conversion_scale(field)? {
-        Some(scale) => integer_output_field(field, scale, number_to_decimal),
+        Some(scale) => integer_output_field(field, scale, number_to_decimal, false),
         None => Ok(Arc::clone(field)),
     }
 }
@@ -89,13 +94,22 @@ fn integer_output_field(
     field: &FieldRef,
     scale: i32,
     number_to_decimal: bool,
+    force_int64: bool,
 ) -> Result<FieldRef, PlanError> {
     if scale <= 0 {
-        return Ok(if matches!(field.data_type(), DataType::Decimal128(_, _)) {
-            Arc::new(field.as_ref().clone().with_data_type(DataType::Int64))
-        } else {
-            Arc::clone(field)
-        });
+        return Ok(
+            if matches!(field.data_type(), DataType::Decimal128(_, _))
+                || (force_int64
+                    && matches!(
+                        field.data_type(),
+                        DataType::Int8 | DataType::Int16 | DataType::Int32
+                    ))
+            {
+                Arc::new(field.as_ref().clone().with_data_type(DataType::Int64))
+            } else {
+                Arc::clone(field)
+            },
+        );
     }
     let data_type = if number_to_decimal {
         let scale = i8::try_from(scale).map_err(|_| {

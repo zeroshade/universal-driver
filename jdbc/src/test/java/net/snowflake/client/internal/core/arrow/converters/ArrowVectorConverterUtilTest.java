@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.math.BigDecimal;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -243,6 +244,44 @@ class ArrowVectorConverterUtilTest extends BaseConverterTest {
       SFSQLException expectedFailure = assertThrows(SFSQLException.class, () -> expected.toLong(0));
       SFSQLException actualFailure = assertThrows(SFSQLException.class, () -> actual.toLong(0));
       assertEquals(expectedFailure.getMessage(), actualFailure.getMessage());
+    }
+  }
+
+  @Test
+  void shouldKeepDecimalConversionsForNegativeFixedScale() {
+    try (Column decimals = ColumnBuilder.decimal("c", 20, -1, fixedMeta(20, -1))) {
+      ColumnBuilder.set(decimals, 0, BigDecimal.valueOf(123, -1));
+
+      ArrowVectorConverter converter = ArrowVectorConverterUtil.initConverter(decimals, this, 0);
+
+      assertEquals(1_230d, converter.toDouble(0));
+      assertArrayEquals(new byte[] {0x04, (byte) 0xce}, converter.toBytes(0));
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    ", false",
+    "invalid, false",
+    "-1, false",
+    "2147483648, false",
+    "0, true",
+    "146, true",
+    "147, false"
+  })
+  void shouldNarrowDayTimeIntervalOnlyWithSimplePrecision(String precision, boolean simple) {
+    Map<String, String> meta = new HashMap<>();
+    meta.put("logicalType", "INTERVAL_DAY_TIME");
+    if (precision != null) {
+      meta.put("precision", precision);
+    }
+    try (Column decimals = ColumnBuilder.decimal("c", 38, 0, meta)) {
+      BigDecimal nanos = BigDecimal.valueOf(123);
+      ColumnBuilder.set(decimals, 0, nanos);
+
+      ArrowVectorConverter converter = ArrowVectorConverterUtil.initConverter(decimals, this, 0);
+
+      assertEquals(simple ? Duration.ofNanos(123) : nanos, converter.toObject(0));
     }
   }
 

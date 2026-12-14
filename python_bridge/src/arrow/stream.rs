@@ -19,6 +19,10 @@ pub(crate) struct RowStream {
 }
 
 impl RowStream {
+    pub(super) fn from_reader(reader: Box<dyn RecordBatchReader + Send>) -> Self {
+        Self { reader }
+    }
+
     pub(crate) fn from_stream_ptr(stream_ptr: i64) -> std::result::Result<Self, StreamError> {
         let raw = stream_ptr as *mut FFI_ArrowArrayStream;
         ensure_stream_releasable(raw)?;
@@ -27,9 +31,7 @@ impl RowStream {
         let owned_stream = unsafe { FFI_ArrowArrayStream::from_raw(raw) };
         let reader = ArrowArrayStreamReader::try_new(owned_stream).context(ReaderCreateSnafu)?;
 
-        Ok(Self {
-            reader: Box::new(reader),
-        })
+        Ok(Self::from_reader(Box::new(reader)))
     }
 
     /// Opens the result set stream without the per-column `"nullable"` field
@@ -63,7 +65,7 @@ impl RowStream {
                 )
             })
             .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
-        Ok(Self { reader })
+        Ok(Self::from_reader(reader))
     }
 
     pub(crate) fn schema(&self) -> SchemaRef {

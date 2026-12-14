@@ -404,10 +404,11 @@ fn row_types_to_columns(row_types: &[RowType]) -> Vec<ColumnMetadata> {
     row_types
         .iter()
         .map(|rt| {
+            // `vectorDimension` is what the decoders validate and use, so a
+            // VECTOR column must not be rebuilt from the other field.
             let dimension = rt
-                .dimension
-                .filter(|&d| d > 0)
-                .or(rt.vector_dimension)
+                .vector_dimension
+                .or(rt.dimension.filter(|&d| d > 0))
                 .map(|v| v as i64);
             ColumnMetadata {
                 name: rt.name.clone(),

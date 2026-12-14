@@ -15,6 +15,8 @@ Logger* CArrowStreamTableIterator::logger =
     new Logger("snowflake.connector.CArrowStreamTableIterator");
 
 namespace {
+  constexpr char collectionFailed[] = "An earlier Arrow batch collection failed during preparation";
+
   void releaseStream(ArrowArrayStream* s) {
     if (s && s->release) s->release(s);
   }
@@ -190,6 +192,11 @@ bool CArrowStreamTableIterator::readNextBatch() {
 }
 
 bool CArrowStreamTableIterator::loadNextBatch() {
+  if (m_collectionState == CollectionState::Failed) {
+    PyErr_SetString(PyExc_RuntimeError, collectionFailed);
+    return false;
+  }
+
   m_currentArrayView.reset();
   if (m_nextBufferedBatch < m_bufferedBatches.size()) {
     m_currentArray.reset(m_bufferedBatches[m_nextBufferedBatch++].get());
@@ -222,6 +229,12 @@ bool CArrowStreamTableIterator::loadNextBatch() {
 }
 
 void CArrowStreamTableIterator::prepareCollection() {
+  if (m_collectionState == CollectionState::Failed) {
+    PyErr_SetString(PyExc_RuntimeError, collectionFailed);
+    return;
+  }
+  if (m_collectionState == CollectionState::Prepared) return;
+
   runTranslatingCxxExceptions([this] {
     for (int64_t col = 0; col < m_columnCount; ++col) {
       ArrowSchema* field = m_schema->children[col];
@@ -244,7 +257,7 @@ void CArrowStreamTableIterator::prepareCollection() {
         if (!decimal128ScaleMatches(parameter, view.decimal_scale)) continue;
       } else if (type == SnowflakeType::Type::INTERVAL_DAY_TIME) {
         ArrowMetadataGetValue(field->metadata, ArrowCharView("precision"), &parameter);
-        if (!isSimpleDayTimePrecision(parameter)) continue;
+        if (view.decimal_scale != 0 || !isSimpleDayTimePrecision(parameter)) continue;
       } else {
         continue;
       }
@@ -282,6 +295,14 @@ void CArrowStreamTableIterator::prepareCollection() {
       m_bufferedBatches.emplace_back(std::move(m_currentArray));
     }
   });
+  if (py::checkPyError()) {
+    // After a failed read, the buffered prefix is not a complete result.
+    m_collectionState = CollectionState::Failed;
+    m_bufferedBatches.clear();
+    m_currentArray.reset();
+  } else {
+    m_collectionState = CollectionState::Prepared;
+  }
 }
 
 // ---------------------------------------------------------------------------

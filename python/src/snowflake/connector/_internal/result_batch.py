@@ -96,7 +96,7 @@ class ResultBatchMixin(ErrorHandlerMixin):
 
     @property
     def rowcount(self) -> int:
-        return self._chunk.row_count if self._chunk.HasField("row_count") else -1
+        return max(-1, self._chunk.row_count) if self._chunk.HasField("row_count") else -1
 
     @property
     def compressed_size(self) -> int | None:
