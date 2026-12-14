@@ -1949,8 +1949,8 @@ mod tests {
                 "TIMESTAMP_NTZ column 'ts' has scale 10; the most is 9",
             ),
             (
-                RowType::vector("v", true, 4_294_967_296, VectorElementType::Int32),
-                "VECTOR column 'v' has dimension 4294967296; the most is 2147483647",
+                RowType::vector("v", true, 2_147_483_648, VectorElementType::Int32),
+                "VECTOR column 'v' has dimension 2147483648; the most is 2147483647",
             ),
         ] {
             let message = format!("Invalid argument error: {message}");

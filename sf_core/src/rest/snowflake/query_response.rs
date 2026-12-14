@@ -1094,11 +1094,11 @@ fn parse_vector_row_type(
     let raw_dim = value.vector_dimension.context(MissingParameterSnafu {
         parameter: format!("row type -> vectorDimension for VECTOR column '{name}'"),
     })?;
-    // Snowflake VECTOR dimensions are bounded (<= 4096) and always fit in usize.
-    // Cast via `as` to match the trust-the-server convention used elsewhere for
-    // server-provided sizes; Arrow's FixedSizeListArray will reject an invalid
-    // size when the array is finalised.
-    let dimension = raw_dim as usize;
+    // `as` would wrap a dimension above `usize::MAX` on a 32-bit target into a
+    // small one that passes validation.
+    let dimension = usize::try_from(raw_dim).ok().context(InvalidFormatSnafu {
+        message: format!("VECTOR column '{name}' has dimension {raw_dim}"),
+    })?;
 
     let element_field =
         value
